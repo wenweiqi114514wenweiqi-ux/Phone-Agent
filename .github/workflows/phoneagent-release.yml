@@ -8,7 +8,7 @@ permissions:
   contents: write
 jobs:
   release:
-    if: github.event.head_commit.message == 'ci: 发布 vc101 release'
+    if: ${{ github.event.head_commit.message == 'ci 发布 vc101 release' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
