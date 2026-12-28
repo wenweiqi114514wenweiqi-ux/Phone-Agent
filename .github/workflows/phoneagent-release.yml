@@ -1,0 +1,35 @@
+name: release-vc101
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/phoneagent-release.yml
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.event.head_commit.message == 'ci: 发布 vc101 release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download APK
+        run: |
+          curl -fsSL --retry 3 -o PhoneAgent-1.0.17-beta-vc101.apk "https://aka.doubaocdn.com/s/2icG8YB2bf"
+          ls -lh PhoneAgent-1.0.17-beta-vc101.apk
+          sha256sum PhoneAgent-1.0.17-beta-vc101.apk
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v1.0.17-beta >/dev/null 2>&1; then
+            gh release upload v1.0.17-beta PhoneAgent-1.0.17-beta-vc101.apk --clobber
+          else
+            gh release create v1.0.17-beta PhoneAgent-1.0.17-beta-vc101.apk --target main --title "v1.0.17-beta（vc101）" --prerelease --notes-file docs/RELEASE_NOTES_v1.0.17-beta.md
+          fi
+      - name: Remove workflow
+        run: |
+          git rm -f .github/workflows/phoneagent-release.yml
+          git config user.name "PhoneAgent"
+          git config user.email "dev@phoneagent.local"
+          git commit -m "ci: 移除临时发布 workflow"
+          git push
