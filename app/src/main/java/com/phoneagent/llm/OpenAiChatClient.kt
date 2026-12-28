@@ -49,14 +49,21 @@ class OpenAiChatClient(
         tools: List<ToolSpec>?,
         config: LlmConfig,
     ): Flow<AgentThought> = flow {
-        // 深度思考强度 → reasoning_effort；OFF 或不启用则不传
+        // 深度思考：DashScope/Qwen 用 enable_thinking 开关；其余用 reasoning_effort 强度
+        val isDashScope = config.baseUrl.contains("dashscope.aliyuncs.com") ||
+            config.model.startsWith("qwen", ignoreCase = true)
         val thinkingEffort = when {
+            isDashScope -> null
             !config.deepThinking -> null
             config.thinkingLevel == "LOW" -> "low"
             config.thinkingLevel == "MIDDLE" -> "medium"
             config.thinkingLevel == "MAX" -> "high"
             else -> null // OFF
         }
+        val enableThinking = if (isDashScope) config.deepThinking else null
+        // 规范化 + 校验（http 只允许内网；自动补协议、去掉多余后缀）
+        val baseUrl = EndpointGuard.requireAllowed(config.baseUrl)
+
         val body = json.encodeToString(
             ChatRequest.serializer(),
             ChatRequest(
@@ -65,20 +72,21 @@ class OpenAiChatClient(
                 tools = tools,
                 stream = true,
                 reasoning_effort = thinkingEffort,
+                enable_thinking = enableThinking,
                 // 请求流式响应同时带 usage，供底部显示上下文占用/缓存占比
                 stream_options = buildJsonObject { put("include_usage", JsonPrimitive(true)) },
             )
         ).toRequestBody(mediaType)
 
         val request = Request.Builder()
-            .url("${config.baseUrl.trimEnd('/')}/chat/completions")
-            .addHeader("Authorization", "Bearer ${config.apiKey}")
+            .url("$baseUrl/chat/completions")
+            .apply { if (config.apiKey.isNotBlank()) addHeader("Authorization", "Bearer ${config.apiKey}") }
             .addHeader("Accept", "text/event-stream")
             .post(body)
             .build()
 
-        // 工具调用增量聚积：index -> (name, arguments)
-        val toolAcc = mutableMapOf<Int, Pair<String?, StringBuilder>>()
+        // 工具调用增量聚积：index -> (name, arguments, id)；id 单独存（OpenAI 只在首个增量里给）
+        val toolAcc = mutableMapOf<Int, ToolAcc>()
 
         val call = client.newCall(request)
         // 协程被取消（用户点"停止"）时立刻掐断连接：
@@ -89,7 +97,7 @@ class OpenAiChatClient(
         call.execute().use { response ->
             if (!response.isSuccessful) {
                 val err = response.body?.string().orEmpty()
-                throw IllegalStateException("LLM 请求失败: HTTP ${response.code} $err")
+                throw LlmHttpException(EndpointGuard.describeHttpError(response.code, err, baseUrl))
             }
 
             val reader: BufferedReader = response.body?.charStream()?.let { BufferedReader(it) }
@@ -127,25 +135,40 @@ class OpenAiChatClient(
         } catch (e: java.io.IOException) {
             // 主动停止：不当成"请求失败"抛给上层
             if (!currentCoroutineContext().isActive) throw CancellationException("stopped", e)
-            throw e
+            if (e is LlmHttpException) throw e
+            throw LlmHttpException(EndpointGuard.describe(e, baseUrl), e)
         } finally {
             cancelHandle?.dispose()
         }
 
-        // 流结束：把聚积完成的工具调用输出为完整事件
-        toolAcc.forEach { (_, pair) ->
-            val name = pair.first
-            val rawArgs = pair.second.toString()
-            if (name != null && rawArgs.isNotBlank()) {
-                emit(AgentThought(type = "tool_call", content = rawArgs, toolName = name))
+        // 流结束：把聚积完成的工具调用输出为完整事件（带原生 id，供 role=tool 回传）
+        toolAcc.forEach { (_, entry) ->
+            val name = entry.name
+            val rawArgs = entry.args.toString()
+            if (name != null) {
+                emit(
+                    AgentThought(
+                        type = "tool_call",
+                        content = rawArgs.ifBlank { "{}" },
+                        toolName = name,
+                        callId = entry.id,
+                    )
+                )
             }
         }
     }.flowOn(Dispatchers.IO)
 
+    /** 工具调用增量聚积器条目。 */
+    private class ToolAcc(
+        var name: String? = null,
+        val args: StringBuilder = StringBuilder(),
+        var id: String? = null,
+    )
+
     /** 处理单行 SSE 数据，返回解析出的事件。 */
     private fun processSseLine(
         line: String,
-        acc: MutableMap<Int, Pair<String?, StringBuilder>>,
+        acc: MutableMap<Int, ToolAcc>,
     ): List<AgentThought> {
         val trimmed = line.trim()
         if (trimmed.isEmpty() || trimmed.startsWith(":")) return emptyList()
@@ -160,7 +183,7 @@ class OpenAiChatClient(
     /** 处理非流式完整 JSON 响应。 */
     private fun processNonStreaming(
         body: String,
-        acc: MutableMap<Int, Pair<String?, StringBuilder>>,
+        acc: MutableMap<Int, ToolAcc>,
     ): List<AgentThought> {
         val events = mutableListOf<AgentThought>()
         val root = try {
@@ -186,8 +209,12 @@ class OpenAiChatClient(
             val fn = obj["function"]?.jsonObject
             val name = fn?.get("name")?.jsonPrimitive?.contentOrNull
             val args = fn?.get("arguments")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val id = obj["id"]?.jsonPrimitive?.contentOrNull
             if (name != null) {
-                acc[index] = name to StringBuilder(args)
+                val e = acc.getOrPut(index) { ToolAcc() }
+                e.name = name
+                e.args.append(args)
+                if (id != null) e.id = id
             }
         }
         return events
@@ -199,7 +226,7 @@ class OpenAiChatClient(
      */
     private fun parseChunk(
         payload: String,
-        acc: MutableMap<Int, Pair<String?, StringBuilder>>,
+        acc: MutableMap<Int, ToolAcc>,
     ): List<AgentThought> {
         val events = mutableListOf<AgentThought>()
         val root = try {
@@ -231,9 +258,12 @@ class OpenAiChatClient(
             val fn = obj["function"]?.jsonObject
             val name = fn?.get("name")?.jsonPrimitive?.contentOrNull
             val argsDelta = fn?.get("arguments")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val id = obj["id"]?.jsonPrimitive?.contentOrNull
 
-            val accEntry = acc.getOrPut(index) { name to StringBuilder() }
-            accEntry.second.append(argsDelta)
+            val accEntry = acc.getOrPut(index) { ToolAcc() }
+            if (name != null) accEntry.name = name
+            if (id != null) accEntry.id = id
+            accEntry.args.append(argsDelta)
             events += AgentThought(type = "tool_call_delta", content = argsDelta, toolName = name)
         }
         return events

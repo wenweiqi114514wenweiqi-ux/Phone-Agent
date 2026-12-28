@@ -53,7 +53,13 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM message WHERE conversationId = :conversationId")
     suspend fun countByConversation(conversationId: String): Int
 
-    @Query("SELECT * FROM message WHERE conversationId = :conversationId ORDER BY createdAt ASC LIMIT :limit")
+    // 取「最新」的 limit 条，再按时间正序返回。
+    // 旧写法 ORDER BY createdAt ASC LIMIT 取到的是最旧 N 条：长会话里当前这句会被挤出窗口，
+    // 模型只能看到上一轮的指令，表现为"聊几句后只听上一句、重复上一步操作"。
+    @Query(
+        "SELECT * FROM (SELECT * FROM message WHERE conversationId = :conversationId " +
+            "ORDER BY createdAt DESC LIMIT :limit) ORDER BY createdAt ASC"
+    )
     suspend fun recentByConversation(conversationId: String, limit: Int): List<MessageEntity>
 
     @Query("SELECT * FROM message WHERE conversationId = :conversationId ORDER BY createdAt DESC LIMIT 1")

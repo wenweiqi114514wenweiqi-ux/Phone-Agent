@@ -37,7 +37,9 @@ import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -308,8 +310,6 @@ private fun SettingsHome(
             }
         }
 
-        StorageAccessRow()
-
         GroupLabel("诊断")
         val logCount by com.phoneagent.util.AppLog.entries.collectAsState()
         SectionEntry(
@@ -328,8 +328,9 @@ private fun SettingsHome(
         )
 
         GroupLabel("权限与执行")
+        StorageAccessRow()
         SectionEntry(
-            icon = Icons.Filled.Lock,
+            icon = Icons.Filled.Notifications,
             title = "后台与保活",
             summary = "通知 · 电池优化 · 前台服务",
             onClick = { onOpen(PAGE_PERMISSION) },
@@ -385,7 +386,9 @@ private fun SettingsHome(
             icon = Icons.Filled.Favorite,
             title = "个性化",
             summary = buildString {
-                append("主色 ${appearance.accent} · 圆角 ${appearance.cornerDp}dp · ")
+                append("主色 ")
+                append(if (appearance.accentCustom != 0L) "自定义" else accentLabel(appearance.accent))
+                append(" · 圆角 ${appearance.cornerDp}dp · ")
                 append(
                     when (appearance.darkMode) {
                         1 -> "浅色"
@@ -410,9 +413,9 @@ private fun SettingsHome(
 
         GroupLabel("测试性功能")
         SectionEntry(
-            icon = Icons.Filled.Build,
+            icon = Icons.Filled.PlayArrow,
             title = "测试组件",
-            summary = "Python 运行时 · 自动准备 · 实验性能力",
+            summary = "Python / PDF / 压缩包 / 图片 · FFmpeg 创作者包 · 实验性能力",
             onClick = { onOpen(PAGE_TEST_COMPONENTS) },
         )
 
@@ -611,6 +614,18 @@ private fun activeSummary(container: AppContainer): String {
     val state by container.modelRepository.state.collectAsState()
     val active = state.active
     return if (active == null) "未添加模型 · 点进去添加" else "${active.name} · ${active.model}"
+}
+
+internal fun accentLabel(key: String): String = when (key) {
+    "Indigo" -> "靛蓝"
+    "Blue" -> "蓝色"
+    "Teal" -> "青色"
+    "Green" -> "绿色"
+    "Orange" -> "橙色"
+    "Pink" -> "粉色"
+    "Purple" -> "紫色"
+    "Slate" -> "灰蓝"
+    else -> key
 }
 
 internal fun lengthLabel(v: Int): String = when (v) {

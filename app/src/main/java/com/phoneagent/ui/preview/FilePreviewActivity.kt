@@ -639,7 +639,11 @@ private fun OfficePreview(
                 }
                 webChromeClient = object : android.webkit.WebChromeClient() {
                     override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
-                        com.phoneagent.util.AppLog.warn("OfficePreview", "${msg.message()} @${msg.lineNumber()}")
+                        // 预览引擎的控制台输出多为字体/渲染提示，不是软件 bug：
+                        // 只把 ERROR 级记为 ENV（可自解/不影响），其余忽略，避免日志被刷屏（降噪）。
+                        if (msg.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                            com.phoneagent.util.AppLog.env("OfficePreview", "${msg.message()} @${msg.lineNumber()}")
+                        }
                         return true
                     }
                 }

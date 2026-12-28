@@ -7,7 +7,7 @@
 不需要服务器，不需要电脑，不需要常驻 ADB。
 装一个 APK，授权 Shizuku 或 Root，填一个模型 Key，能力就长在设备上。
 
-[![version](https://img.shields.io/badge/version-1.0.16-2f6fed?style=flat-square)](https://github.com/wenweiqi114514wenweiqi-ux/Phone-Agent/releases)
+[![version](https://img.shields.io/badge/version-1.0.17--beta-2f6fed?style=flat-square)](https://github.com/wenweiqi114514wenweiqi-ux/Phone-Agent/releases)
 [![android](https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![kotlin](https://img.shields.io/badge/Kotlin-2.0.21-7f52ff?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![compose](https://img.shields.io/badge/Compose-Material%203-4285f4?style=flat-square)](https://developer.android.com/jetpack/compose)
@@ -228,15 +228,15 @@ Phone-Agent/
 
 ## 版本
 
-当前 **1.0.16**（versionCode 90）。本版重点：
+当前 **1.0.17-beta**（versionCode 101，2026-12-28）。本版重点：
 
-- **旧附件自动迁移** — 首次启动把旧会话附件搬到对应会话目录，重名追加序号，原文件保留
-- **删除会话即清文件** — 删除弹窗显示目录占用，可勾选「同时删除本会话文件」，默认勾选
-- **会话存储管理** — 设置页新增占用统计与「清理无主会话目录」
-- **口语化工具命中** — 「截屏 / 点一下 / 划一下 / 装一下」也能选对工具组
-- 延续 beta：会话独立目录、流式收尾兜底、36 个核心工具按需下发
+- **修复全部已登记问题** — 三轮审计的 25 项问题（执行通道超时 / 死锁、shell 参数转义、下载取消、上下文预算、原生 tool_calls 协议、更新包签名校验、API Key 加密存储等）一次修完
+- **上下文只按 token 预算裁剪** — 去掉 40 条消息条数门禁，历史按模型上下文容量装载，长对话不再聊几句就「只听上一句」
+- **模型配置页重写** — 添加模型只需 API Key 与 URL，可拉取模型列表并测试连通性；支持通义千问等预设与自定义
+- **错误日志降噪** — 模型 / 网络 / 配置类错误与预览控制台提示不再计入「软件问题」
+- **界面与体验** — 全局视觉优化、聊天内下载进度条、流式思考保留、切换 Tab 不再重复渲染
 
-详细变更见 [docs/RELEASE_NOTES_v1.0.16.md](docs/RELEASE_NOTES_v1.0.16.md)，完整历史见 [Releases](https://github.com/wenweiqi114514wenweiqi-ux/Phone-Agent/releases)。
+详细变更见 [docs/RELEASE_NOTES_v1.0.17-beta.md](docs/RELEASE_NOTES_v1.0.17-beta.md)，完整历史见 [Releases](https://github.com/wenweiqi114514wenweiqi-ux/Phone-Agent/releases)。
 
 ---
 
@@ -298,7 +298,7 @@ Phone-Agent/
 | [docs/tools.json](docs/tools.json) | 工具定义示例与参数结构 |
 | [docs/system_prompt.md](docs/system_prompt.md) | 系统提示词与行为约束 |
 | [docs/command_map.md](docs/command_map.md) | 工具到底层命令的映射 |
-| [docs/RELEASE_NOTES_v1.0.16.md](docs/RELEASE_NOTES_v1.0.16.md) | 当前版本变更说明 |
+| [docs/RELEASE_NOTES_v1.0.17-beta.md](docs/RELEASE_NOTES_v1.0.17-beta.md) | 当前版本变更说明 |
 
 ---
 

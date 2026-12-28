@@ -182,6 +182,7 @@ fun UpdateSettingsPage(container: AppContainer) {
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    TextButton(onClick = { container.updater.cancelDownload() }) { Text("取消下载") }
                 }
 
                 state.hint?.let {
@@ -211,6 +212,7 @@ fun UpdateSettingsPage(container: AppContainer) {
                 container.updater.startUpdate(release)
                 details = null
             },
+            onCancel = { container.updater.cancelDownload() },
         )
     }
 }

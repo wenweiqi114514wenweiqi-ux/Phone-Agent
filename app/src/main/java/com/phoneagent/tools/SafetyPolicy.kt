@@ -19,9 +19,14 @@ enum class Decision { EXECUTE, CONFIRM, REFUSE }
 object SafetyPolicy {
     fun decide(mode: SafetyMode, risk: ToolRisk): Decision = when (mode) {
         SafetyMode.ALLOW_ALL -> Decision.EXECUTE
-        SafetyMode.CONFIRM_HIGH -> if (risk == ToolRisk.HIGH) Decision.CONFIRM else Decision.EXECUTE
+        // 「需要允许」：高危与中危都弹确认，低危直接执行（中危不再被静默当低危）
+        SafetyMode.CONFIRM_HIGH -> if (risk == ToolRisk.LOW) Decision.EXECUTE else Decision.CONFIRM
         SafetyMode.CONFIRM_ALL -> Decision.CONFIRM
     }
 
-    fun parseRisk(raw: String): ToolRisk = if (raw.equals("high", ignoreCase = true)) ToolRisk.HIGH else ToolRisk.LOW
+    fun parseRisk(raw: String): ToolRisk = when {
+        raw.equals("high", ignoreCase = true) -> ToolRisk.HIGH
+        raw.equals("medium", ignoreCase = true) -> ToolRisk.MEDIUM
+        else -> ToolRisk.LOW
+    }
 }

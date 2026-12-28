@@ -103,6 +103,15 @@ class SettingsRepository(context: Context) {
         get() = prefs.getString(KEY_TEST_PY_VERSION, "")!!
         set(value) = prefs.edit().putString(KEY_TEST_PY_VERSION, value).apply()
 
+    /** 创作者特殊组件：FFmpeg + ffprobe，默认关闭；普通用户不需要下载。 */
+    var ffmpegCreatorEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FFMPEG_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_FFMPEG_ENABLED, value).apply()
+
+    var ffmpegCreatorVersion: String
+        get() = prefs.getString(KEY_FFMPEG_VERSION, "")!!
+        set(value) = prefs.edit().putString(KEY_FFMPEG_VERSION, value).apply()
+
     var aiPersona: String
         get() = prefs.getString(KEY_AI_PERSONA, "")!!
         set(value) = prefs.edit().putString(KEY_AI_PERSONA, value).apply()
@@ -174,6 +183,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_UPDATE_ETAG = "update_cache_etag"
         private const val KEY_TEST_AUTO = "test_components_auto"
         private const val KEY_TEST_PY_VERSION = "test_python_version"
+        private const val KEY_FFMPEG_ENABLED = "ffmpeg_creator_enabled"
+        private const val KEY_FFMPEG_VERSION = "ffmpeg_creator_version"
 
         /** 可选上下文长度（token）。 */
         val CONTEXT_OPTIONS: List<Int> = listOf(

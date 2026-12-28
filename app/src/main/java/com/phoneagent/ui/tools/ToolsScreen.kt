@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -70,37 +71,24 @@ fun ToolsScreen(container: AppContainer, modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item(key = "head") {
+            val zipNames = tools.count { it.name == "file_zip" || it.name == "file_unzip" || it.name == "file_zip_list" }
+            val docNames = tools.count { it.name == "doc_write" || it.name == "sheet_write" || it.name == "ppt_write" }
             Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "工具",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    StatPill("已启用 $enabledCount / ${tools.size}", ok = true)
                     Spacer(Modifier.weight(1f))
-                    Text(
-                        "$enabledCount/${tools.size} 已启用",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
-                    )
+                    StatPill("压缩 $zipNames/3", ok = zipNames >= 3)
+                    StatPill("文档 $docNames/3", ok = docNames >= 3)
                 }
-                val zipNames = tools.count { it.name == "file_zip" || it.name == "file_unzip" || it.name == "file_zip_list" }
-                val docNames = tools.count { it.name == "doc_write" || it.name == "sheet_write" || it.name == "ppt_write" }
                 Text(
-                    "关闭后模型将看不到该工具 · 共 " + tools.size + " 个 · 压缩 " +
-                        (if (zipNames > 0) "就绪（" + zipNames + "/3）" else "缺失") +
-                        " · 文档 " + (if (docNames > 0) "就绪（" + docNames + "/3）" else "缺失"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (zipNames > 0 && docNames > 0) {
-                        MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f)
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
-                )
-                Text(
-                    "点分组标题可展开/收起；列表由代码内置定义直接合并，不依赖数据库",
+                    "关闭后模型将看不到该工具；点分组标题可展开/收起",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
+                    modifier = Modifier.padding(top = 6.dp),
                 )
             }
         }
@@ -203,10 +191,26 @@ fun ToolsScreen(container: AppContainer, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun StatPill(text: String, ok: Boolean) {
+    Surface(
+        color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+        contentColor = if (ok) MaterialTheme.colorScheme.onPrimaryContainer
+        else MaterialTheme.colorScheme.onErrorContainer,
+        shape = CircleShape,
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+        )
+    }
+}
+
+@Composable
 private fun ToolCard(tool: ToolDefinition, onToggle: (Boolean) -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,
         ),
@@ -252,17 +256,28 @@ private fun ToolCard(tool: ToolDefinition, onToggle: (Boolean) -> Unit) {
 @Composable
 private fun RiskBadge(risk: String) {
     val isHigh = risk == "high"
+    val isMedium = risk == "medium"
     Surface(
-        color = if (isHigh) MaterialTheme.colorScheme.errorContainer
-        else MaterialTheme.colorScheme.secondaryContainer,
+        color = when {
+            isHigh -> MaterialTheme.colorScheme.errorContainer
+            isMedium -> MaterialTheme.colorScheme.tertiaryContainer
+            else -> MaterialTheme.colorScheme.secondaryContainer
+        },
         shape = RoundedCornerShape(4.dp),
         modifier = Modifier.padding(start = 6.dp),
     ) {
         Text(
-            text = if (isHigh) "高危" else "安全",
+            text = when {
+                isHigh -> "高危"
+                isMedium -> "中危"
+                else -> "安全"
+            },
             style = MaterialTheme.typography.labelSmall,
-            color = if (isHigh) MaterialTheme.colorScheme.onErrorContainer
-            else MaterialTheme.colorScheme.onSecondaryContainer,
+            color = when {
+                isHigh -> MaterialTheme.colorScheme.onErrorContainer
+                isMedium -> MaterialTheme.colorScheme.onTertiaryContainer
+                else -> MaterialTheme.colorScheme.onSecondaryContainer
+            },
             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
         )
     }

@@ -17,9 +17,6 @@ class ToolParser(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** 被禁止出现在参数值中的 shell 元字符（防注入）。 */
-    private val forbiddenChars = listOf(";", "|", "&", ">", "<", "`", "$", "\\", "\n", "\r")
-
     /**
      * @param toolName 工具名（注册表内）
      * @param args     LLM 填写的参数（JsonObject）
@@ -52,21 +49,35 @@ class ToolParser(
         return parse(name, args)
     }
 
-    /** 这些工具的参数本身可能包含 shell 元字符（写文件内容、通用命令、HTTP body），跳过注入过滤，由高危确认兜底。 */
+    /** 这些工具的"内容/命令"参数本身就要保留 shell 元字符（写文件内容、通用命令、HTTP body），不做转义。 */
     private val skipFilterTools = setOf("shell_exec", "file_write", "file_append", "http_post", "curl_exec")
 
-    /** 用参数渲染最终 shell 命令（执行层消费），并做注入阻断。 */
+    /** 即使在被跳过过滤的工具里，这些键仍是"内容/命令"本体，保留原样；其余键（路径/url 等）仍转义。 */
+    private val rawContentKeys = setOf("command", "content", "body", "data")
+
+    /**
+     * 用参数渲染最终 shell 命令（执行层消费）。
+     * 防注入改为"逐参数单引号转义"：单引号内所有元字符都是字面量，
+     * 比黑名单删字符可靠（黑名单漏掉引号/空格/通配符时可被 breakout）。
+     * 模板里若已用双引号包住 {key}，连双引号一起替换成转义后的单引号字面量，避免双重引号。
+     */
     fun renderShell(tool: ToolDefinition, args: JsonObject): String {
-        val template = tool.commandTemplate
+        var template = tool.commandTemplate
             ?: throw IllegalArgumentException("工具 ${tool.name} 无命令模板，无法以 shell 方式执行")
-        var result = template
+        // 写文件 heredoc：固定分隔符可被内容里的同名行提前终止 → 换随机分隔符
+        if (tool.name == "file_write" || tool.name == "file_append") {
+            val delim = "PA_EOF_" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+            template = template.replace("PHONEAGENT_EOF", delim)
+        }
         val skipFilter = tool.name in skipFilterTools
+        var result = template
         for ((key, value) in args) {
-            var raw = value.jsonPrimitive.contentOrNull ?: ""
-            if (!skipFilter) {
-                forbiddenChars.forEach { c -> raw = raw.replace(c, "") }
-            }
-            result = result.replace("{${key}}", raw)
+            val raw = value.jsonPrimitive.contentOrNull ?: ""
+            val keepRaw = skipFilter && key in rawContentKeys
+            val replacement = if (keepRaw) raw else com.phoneagent.exec.ShellQuote.quote(raw)
+            // 先替换"双引号包住的占位符"，再替换裸占位符
+            result = result.replace("\"{${key}}\"", replacement)
+            result = result.replace("{${key}}", replacement)
         }
         return result
     }
@@ -84,6 +95,26 @@ class ToolParser(
                 throw IllegalArgumentException("工具 ${tool.name} 缺少必填参数: $key")
             }
         }
-        // TODO: 按 schema 的 type 做类型校验（骨架先只查必填）
+        // 按 schema 的 type 做类型校验：number/integer 必须是数字，boolean 必须是布尔，string 必须是字符串
+        val props = schema["properties"] as? JsonObject ?: return
+        for ((key, value) in args) {
+            val type = (props[key] as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull ?: continue
+            val prim = value as? kotlinx.serialization.json.JsonPrimitive ?: continue
+            if (prim.isString) {
+                if (type == "number" || type == "integer") {
+                    if (prim.contentOrNull?.toDoubleOrNull() == null) {
+                        throw IllegalArgumentException("工具 ${tool.name} 参数 $key 应为数字，实际：${prim.content}")
+                    }
+                } else if (type == "boolean") {
+                    if (prim.contentOrNull !in setOf("true", "false")) {
+                        throw IllegalArgumentException("工具 ${tool.name} 参数 $key 应为布尔，实际：${prim.content}")
+                    }
+                }
+            } else {
+                if (type == "string") {
+                    throw IllegalArgumentException("工具 ${tool.name} 参数 $key 应为字符串")
+                }
+            }
+        }
     }
 }

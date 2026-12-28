@@ -5,6 +5,7 @@ import com.phoneagent.tools.ToolHandler
 import com.phoneagent.tools.ToolParser
 import com.phoneagent.component.TestComponentManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -13,6 +14,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,9 +39,9 @@ class ShizukuExecutor(
     override val isReady: Boolean
         get() = RootShell.available == true || manager.status.value == ShizukuStatus.READY
 
-    /** 下载进度回调（percent 0-100，bytes 已下载字节）。由 AgentController 在执行 file_download 时注入。 */
+    /** 当前正在进行的下载 call：用户点停止时由 execute 的协程取消钩子掐断。 */
     @Volatile
-    override var onProgress: ((percent: Int, bytes: Long) -> Unit)? = null
+    private var activeDownloadCall: okhttp3.Call? = null
 
     /** HTTP 客户端（主进程直接用，不依赖 Android shell 的 curl）。下载单独用长超时客户端。 */
     private val httpClient = OkHttpClient.Builder()
@@ -60,7 +62,14 @@ class ShizukuExecutor(
         "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
     )
 
-    override suspend fun execute(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+    override suspend fun execute(
+        command: ParsedCommand,
+        onProgress: ((percent: Int, bytes: Long) -> Unit)?,
+    ): ExecResult = withContext(Dispatchers.IO) {
+        // 协程被取消（用户停止）时掐断正在进行的下载，避免阻塞读等到超时
+        val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]
+            ?.invokeOnCompletion { activeDownloadCall?.cancel() }
+        try {
         when (ToolHandler.valueOf(command.tool.handler.uppercase())) {
             ToolHandler.SHELL -> {
                 if (!isReady) {
@@ -78,12 +87,15 @@ class ShizukuExecutor(
                 }
                 execShell(command)
             }
-            ToolHandler.API -> execApi(command)
+            ToolHandler.API -> execApi(command, onProgress)
             ToolHandler.UI -> ExecResult(
                 ok = false, output = "",
                 error = "界面操控已下线：本版本移除了无障碍点击/滑动能力，请用文件、网络或看图类工具完成任务",
             )
             ToolHandler.COMPOSE -> ExecResult(ok = false, output = "", error = "compose 工具暂未实现")
+        }
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -136,20 +148,31 @@ class ShizukuExecutor(
         }
     }
 
-    /** python3 找不到时，别让模型继续猜，直接告诉它测试组件在哪。 */
+    /** python3 / ffmpeg 找不到时，别让模型继续猜，直接告诉它测试组件在哪。 */
     private fun withComponentHint(cmd: String, raw: String): String {
-        if (testComponents?.isPythonCommand(cmd) != true) return raw
-        if (!raw.contains("not found") && !raw.contains("No such file") && !raw.contains("127")) return raw
-        return raw + "\n\nPython 运行时还没就绪。App 会自动准备；可到「设置 → 测试性功能 → 测试组件」查看进度。"
+        if (testComponents?.isPythonCommand(cmd) == true &&
+            (raw.contains("not found") || raw.contains("No such file") || raw.contains("127"))
+        ) {
+            return raw + "\n\nPython 运行时还没就绪。App 会自动准备；可到「设置 → 测试性功能 → 测试组件」查看进度。"
+        }
+        if (testComponents?.isFfmpegCommand(cmd) == true &&
+            (raw.contains("not found") || raw.contains("No such file") || raw.contains("127"))
+        ) {
+            return raw + "\n\nFFmpeg 是创作者特殊组件，默认关闭，不随安装包下载。可到「设置 → 测试性功能 → 测试组件」启用并导入 ffmpeg-arm64.zip。"
+        }
+        return raw
     }
 
     /** 原生 API 工具：HTTP 请求、DNS 解析、OCR 识别等（无需 shell 权限，主进程直接执行）。 */
-    private suspend fun execApi(command: ParsedCommand): ExecResult {
+    private suspend fun execApi(
+        command: ParsedCommand,
+        onProgress: ((Int, Long) -> Unit)? = null,
+    ): ExecResult {
         return when (command.tool.name) {
             "http_get" -> httpGet(command)
             "http_post" -> httpPost(command)
             "dns_lookup" -> dnsLookup(command)
-            "file_download" -> fileDownload(command)
+            "file_download" -> fileDownload(command, onProgress)
             "ocr_image" -> ocrImage(command)
             "web_fetch" -> webFetch(command)
             "submit_file" -> submitFile(command)
@@ -163,6 +186,19 @@ class ShizukuExecutor(
             "file_zip" -> zipCreate(command)
             "file_unzip" -> zipExtract(command)
             "file_zip_list" -> zipList(command)
+            "archive_create" -> archiveCreate(command)
+            "archive_extract" -> archiveExtract(command)
+            "archive_list" -> archiveList(command)
+            "pdf_info" -> pdfInfo(command)
+            "pdf_text" -> pdfText(command)
+            "pdf_merge" -> pdfMerge(command)
+            "pdf_split" -> pdfSplit(command)
+            "pdf_to_images" -> pdfToImages(command)
+            "image_info" -> imageInfo(command)
+            "image_convert" -> imageConvert(command)
+            "image_resize" -> imageResize(command)
+            "image_crop" -> imageCrop(command)
+            "image_compress" -> imageCompress(command)
             "set_system_setting" -> setSystemSetting(command)
             "set_keepalive" -> setKeepAlive(command)
             else -> ExecResult(ok = false, output = "", error = "API 工具 ${command.tool.name} 尚未实现")
@@ -491,8 +527,107 @@ class ShizukuExecutor(
     }
 
 
-    /** doc_write：直接用原生 OOXML 写 docx，模型不用再手工拼 ZIP。 */
-    private suspend fun docWrite(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+    private suspend fun archiveCreate(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        val src = command.args["src"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val dest = command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val format = command.args["format"]?.jsonPrimitive?.contentOrNull
+        ArchiveToolKit.create(src, dest, format)
+    }
+
+    private suspend fun archiveExtract(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ArchiveToolKit.extract(
+            command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        )
+    }
+
+    private suspend fun archiveList(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ArchiveToolKit.list(command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty())
+    }
+
+    private suspend fun pdfInfo(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        PdfToolKit.info(context, command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty())
+    }
+
+    private suspend fun pdfText(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        PdfToolKit.text(
+            context,
+            command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["start"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 1,
+            command.args["end"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["dest"]?.jsonPrimitive?.contentOrNull,
+        )
+    }
+
+    private suspend fun pdfMerge(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        PdfToolKit.merge(
+            context,
+            command.args["paths"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        )
+    }
+
+    private suspend fun pdfSplit(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        PdfToolKit.split(
+            context,
+            command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["pages"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        )
+    }
+
+    private suspend fun pdfToImages(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        PdfToolKit.toImages(
+            context,
+            command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["scale"]?.jsonPrimitive?.contentOrNull?.toFloatOrNull() ?: 2.0f,
+        )
+    }
+
+    private suspend fun imageInfo(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ImageToolKit.info(command.args["path"]?.jsonPrimitive?.contentOrNull.orEmpty())
+    }
+
+    private suspend fun imageConvert(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ImageToolKit.convert(
+            command.args["src"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["quality"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 88,
+        )
+    }
+
+    private suspend fun imageResize(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ImageToolKit.resize(
+            command.args["src"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["width"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["height"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["quality"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 88,
+        )
+    }
+
+    private suspend fun imageCrop(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ImageToolKit.crop(
+            command.args["src"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["x"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["y"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["width"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["height"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+            command.args["quality"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 88,
+        )
+    }
+
+    private suspend fun imageCompress(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
+        ImageToolKit.compress(
+            command.args["src"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["dest"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            command.args["max_kb"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+        )
+    }
+
+    /** doc_write：直接用原生 OOXML 写 docx，模型不用再手工拼 ZIP。 */    private suspend fun docWrite(command: ParsedCommand): ExecResult = withContext(Dispatchers.IO) {
         val path = command.args["path"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val title = command.args["title"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
         val content = command.args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -747,11 +882,19 @@ class ShizukuExecutor(
      * 再通过 Shizuku shell 的 cp 复制到用户指定的目标路径（system 身份可写 /sdcard）。
      * 下载过程中实时回调进度（onProgress），供 UI 显示"正在下载 xx%"。
      */
-    private fun fileDownload(command: ParsedCommand): ExecResult {
+    private fun fileDownload(
+        command: ParsedCommand,
+        onProgress: ((Int, Long) -> Unit)?,
+    ): ExecResult {
         val url = command.args["url"]?.jsonPrimitive?.contentOrNull
             ?: return ExecResult(ok = false, output = "", error = "缺少 url 参数")
         val target = command.args["path"]?.jsonPrimitive?.contentOrNull
             ?: return ExecResult(ok = false, output = "", error = "缺少 path 参数")
+        // 只允许 http/https：拒绝 file:// content:// 等本地协议，避免被当 SSRF/本地读跳板
+        val scheme = android.net.Uri.parse(url).scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            return ExecResult(ok = false, output = "", error = "不支持的下载协议：$scheme（仅 http/https）")
+        }
         return try {
             val fileName = target.substringAfterLast('/').ifBlank { "download_${System.currentTimeMillis()}" }
             if (!downloadDir.exists()) downloadDir.mkdirs()
@@ -760,7 +903,9 @@ class ShizukuExecutor(
             val request = Request.Builder().url(url).apply {
                 browserHeaders.forEach { (k, v) -> header(k, v) }
             }.build()
-            downloadClient.newCall(request).execute().use { response ->
+            val call = downloadClient.newCall(request)
+            activeDownloadCall = call
+            call.execute().use { response ->
                 if (!response.isSuccessful) {
                     return ExecResult(ok = false, output = "", error = "下载失败: HTTP ${response.code}")
                 }
@@ -788,14 +933,16 @@ class ShizukuExecutor(
             }
             val sizeKb = tmpFile.length() / 1024
             onProgress?.invoke(100, tmpFile.length())
+            activeDownloadCall = null
 
-            // 通过 Shizuku shell 复制到目标路径（创建父目录）
+            // 通过 Shizuku shell 复制到目标路径（创建父目录）；路径统一单引号转义防注入
             val svc = manager.shellService
             return if (svc != null) {
                 val targetDir = target.substringBeforeLast('/', "")
+                val q = ShellQuote
                 val cpCmd = buildString {
-                    if (targetDir.isNotEmpty()) append("mkdir -p \"$targetDir\" && ")
-                    append("cp \"${tmpFile.absolutePath}\" \"$target\" && chmod 644 \"$target\"")
+                    if (targetDir.isNotEmpty()) append("mkdir -p ${q.quote(targetDir)} && ")
+                    append("cp ${q.quote(tmpFile.absolutePath)} ${q.quote(target)} && chmod 644 ${q.quote(target)}")
                 }
                 val cpResult = svc.exec(cpCmd)
                 if (cpResult.startsWith("ERROR(") || cpResult.startsWith("EXCEPTION:")) {
@@ -808,6 +955,7 @@ class ShizukuExecutor(
                 ExecResult(ok = true, output = "已下载到 ${tmpFile.absolutePath}（${sizeKb} KB）。注：未激活 Shizuku，无法复制到 $target")
             }
         } catch (e: Exception) {
+            activeDownloadCall = null
             ExecResult(ok = false, output = "", error = "下载失败: ${e.message}")
         }
     }

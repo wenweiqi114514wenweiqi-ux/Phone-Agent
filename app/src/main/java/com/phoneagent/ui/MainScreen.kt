@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
@@ -195,6 +196,10 @@ fun MainScreen() {
         modifier = Modifier.imePadding(),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
+            if (selected == 3 && settingsPage != 0) {
+                // 设置二级页自带「返回 + 标题」头部，这里只留状态栏占位，不再叠一层「设置」标题
+                Box(Modifier.fillMaxWidth().statusBarsPadding())
+            } else {
             // 顶栏与页面同底色，不再固定用 surface：自定义背景后整块界面是连续的。
             Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
             CenterAlignedTopAppBar(
@@ -224,6 +229,7 @@ fun MainScreen() {
                     }
                 },
             )
+            }
             }
         },
         bottomBar = {
@@ -332,16 +338,17 @@ fun MainScreen() {
                     hint = updateState.hint,
                     onDismiss = { noBeta -> container.updater.dismiss(noBeta) },
                     onUpdate = { noBeta -> container.updater.startUpdate(release, noBeta) },
+                    onCancel = { container.updater.cancelDownload() },
                 )
             }
 
-            // 悬浮在最上层，不挤占内容
+            // 有问题时从顶部滑出，不再盖住底部输入坞
             IssueNotice(
                 openIssues = openIssues,
                 onOpenLog = { com.phoneagent.util.AppEvents.requestOpenLog() },
                 modifier = Modifier
-                    .align(androidx.compose.ui.Alignment.BottomCenter)
-                    .padding(bottom = 12.dp),
+                    .align(androidx.compose.ui.Alignment.TopCenter)
+                    .padding(top = 8.dp),
             )
         }
     }

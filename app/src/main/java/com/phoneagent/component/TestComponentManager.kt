@@ -37,6 +37,9 @@ class TestComponentManager(
     private val shizukuManager: ShizukuManager,
 ) {
 
+    /** 创作者特殊组件，默认关闭；页面和 Agent 提示共用这一份状态。 */
+    val ffmpeg = FfmpegComponent(context, settings, shizukuManager)
+
     enum class Status {
         UNKNOWN,
         NOT_INSTALLED,
@@ -65,23 +68,28 @@ class TestComponentManager(
     /** 给 Agent 的提示块：只有确认 READY 才写，避免旧结论污染下一轮。 */
     fun promptBlock(): String {
         val s = _state.value
-        if (s.status != Status.READY) return ""
+        val ffmpegBlock = ffmpeg.promptBlock()
+        val pythonReady = s.status == Status.READY
+        if (!pythonReady && ffmpegBlock.isBlank()) return ""
         return buildString {
-            append("\n## 本机测试组件\n")
-            append("- Python ")
-            append(s.version ?: VERSION)
-            append("：已就绪，可直接在 shell_exec 里使用 python3 / pip3。\n")
-            append("- 不要再用 printf/echo 逐字节拼二进制；需要音频、脚本、数据处理时优先写 Python 脚本。\n")
-            append("- 组件由 App 自动准备，不需要你下载或安装任何东西。\n")
+            if (pythonReady) {
+                append("\n## 本机测试组件\n")
+                append("- Python ")
+                append(s.version ?: VERSION)
+                append("：已就绪，可直接在 shell_exec 里使用 python3 / pip3。\n")
+                append("- 不要再用 printf/echo 逐字节拼二进制；需要音频、脚本、数据处理时优先写 Python 脚本。\n")
+                append("- 组件由 App 自动准备，不需要你下载或安装任何东西。\n")
+            }
+            append(ffmpegBlock)
         }
     }
 
     /** 是否已就绪（线程安全快照）。 */
     fun isReady(): Boolean = _state.value.status == Status.READY
 
-    /** Shell 环境前缀：只在就绪时注入，避免半成品影响所有命令。 */
+    /** Shell 环境前缀：Python 或 FFmpeg 任一就绪就注入，避免半成品影响所有命令。 */
     fun shellEnvPrefix(): String {
-        if (!isReady()) return ""
+        if (!isReady() && !ffmpeg.isReady()) return ""
         return "export PATH=$ROOT/bin:$ROOT/home/.local/bin:\$PATH; " +
             "export HOME=$ROOT/home; export TMPDIR=$ROOT/tmp; "
     }
@@ -89,6 +97,8 @@ class TestComponentManager(
     fun isPythonCommand(command: String): Boolean {
         return PYTHON_REF.containsMatchIn(command)
     }
+
+    fun isFfmpegCommand(command: String): Boolean = ffmpeg.isFfmpegCommand(command)
 
     /** 刷新安装状态。执行通道没就绪时不误报「已安装」。 */
     suspend fun refresh() = withContext(Dispatchers.IO) {
@@ -223,6 +233,7 @@ class TestComponentManager(
         val result = runShell("rm -rf $ROOT")
         if (result.ok) {
             settings.testPythonVersion = ""
+            ffmpeg.resetAfterRootCleared()
             _state.value = State(status = Status.NOT_INSTALLED, message = "已清理全部组件")
         } else {
             _state.value = State(status = Status.ERROR, message = "清理失败", detail = result.output.take(500))

@@ -25,6 +25,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -75,6 +76,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +98,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -253,6 +256,14 @@ fun ChatScreen(
     var lastSeenCompletionAt by remember { mutableStateOf(0L) }
 
     LaunchedEffect(listState) {
+        // 程序滚动真正停稳后才清标志：避免 scrollToItem 返回后仍在 settling 时
+        // 被用户滚动判定误当成"用户上滑"而关掉跟随（#27）。
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) programmaticScroll = false
+        }
+    }
+
+    LaunchedEffect(listState) {
         // 只在“用户自己滚动”的开始/结束改跟随状态。
         // 内容变长也会让 canScrollForward 变化，不能拿它直接判断“用户离开了底部”。
         var userScrollActive = false
@@ -298,12 +309,7 @@ fun ChatScreen(
         val showToolStatus = state.sending && state.streamingText.isNotEmpty() &&
             latestThought != null &&
             latestThought.type in setOf("tool_call", "tool_call_delta", "progress", "command")
-        val liveItemCount = when {
-            !state.sending -> 0
-            state.streamingText.isEmpty() -> 1
-            showToolStatus -> 2
-            else -> 1
-        }
+        val liveItemCount = if (state.sending) 1 else 0
 
         // 贴底跟随：只有用户还在底部时才滚到最新；用户上滑后绝不再拽回去。
         val itemCount = groups.size + liveItemCount
@@ -311,11 +317,7 @@ fun ChatScreen(
         LaunchedEffect(itemCount, lastLen / 40, thoughtLen / 32) {
             if (!followTail || itemCount == 0) return@LaunchedEffect
             programmaticScroll = true
-            try {
-                listState.scrollToItem(itemCount - 1, Int.MAX_VALUE)
-            } finally {
-                programmaticScroll = false
-            }
+            listState.scrollToItem(itemCount - 1, Int.MAX_VALUE)
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -338,20 +340,22 @@ fun ChatScreen(
                     onRegenerate = { confirmRegen = it },
                 )
             }
-            if (state.sending && state.streamingText.isEmpty()) {
-                item {
-                    ThoughtPanel(
-                        thoughts = state.thoughts,
-                        showReasoning = container.settings.showReasoning,
-                    )
+            if (state.sending) {
+                val statusText = when {
+                    state.streamingText.isNotEmpty() && !showToolStatus -> null
+                    latestThought?.type == "progress" -> latestThought.content
+                    latestThought != null && latestThought.type in setOf("tool_call", "tool_call_delta", "command") ->
+                        "使用了 ${latestThought.toolName ?: latestThought.content.take(20)} · 执行中"
+                    else -> "思考中…"
                 }
-            }
-            if (state.sending && state.streamingText.isNotEmpty()) {
-                item { StreamingAnswer(state.streamingText, mdRadius) }
-                // 工具执行期间前文继续留在屏幕上，但下面仍要有一行“正在执行”，
-                // 否则用户会以为这段文字卡死了。
-                if (showToolStatus) {
-                    item { ThoughtPanel(state.thoughts, showReasoning = false) }
+                item {
+                    StreamingTerminal(
+                        reasoning = state.streamingReasoning,
+                        text = state.streamingText,
+                        showReasoning = container.settings.showReasoning,
+                        statusText = statusText,
+                        progressPercent = state.thoughts.lastOrNull { it.type == "progress" }?.percent,
+                    )
                 }
             }
         }
@@ -368,11 +372,7 @@ fun ChatScreen(
                     followTail = true
                     scope.launch {
                         programmaticScroll = true
-                        try {
-                            listState.scrollToItem(maxOf(0, itemCount - 1), Int.MAX_VALUE)
-                        } finally {
-                            programmaticScroll = false
-                        }
+                        listState.scrollToItem(maxOf(0, itemCount - 1), Int.MAX_VALUE)
                     }
                 },
                 shape = RoundedCornerShape(50),
@@ -473,7 +473,7 @@ fun ChatScreen(
                 onClick = { sheet = SheetKind.MODEL },
                 label = {
                     Text(
-                        if (state.deepThinking) "思考 · ${state.thinkingLevel} · ${fmtCtx(state.contextLength)}"
+                        if (state.deepThinking) "思考 · ${thinkingLabel(state.thinkingLevel)} · ${fmtCtx(state.contextLength)}"
                         else "思考与上下文"
                     )
                 },
@@ -710,12 +710,20 @@ fun ChatScreen(
             text = {
                 Column {
                     Text("工具：${pending.tool.name}")
-                    Text("风险：${state.pendingRisk}")
-                    Text(
-                        text = pending.tool.commandTemplate ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
+                    Text("风险：${if (state.pendingRisk?.name == "HIGH") "高（需确认）" else "低"}")
+                    pending.tool.commandTemplate?.let { tpl ->
+                        Text(
+                            text = tpl,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(8.dp),
+                        )
+                    }
                 }
             },
             confirmButton = { TextButton(onClick = { viewModel.respondConfirm(true) }) { Text("允许") } },
@@ -861,13 +869,15 @@ private fun UserBubble(msg: MessageEntity, onEdit: () -> Unit = {}) {
     }
     val legacyCount = remember(legacyMatch) { legacyMatch?.groupValues?.getOrNull(1)?.toIntOrNull() }
     Column(modifier = Modifier.fillMaxWidth()) {
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+        val maxBubble = maxWidth * 0.86f
         Surface(
             color = MaterialTheme.colorScheme.surface,
             contentColor = MaterialTheme.colorScheme.onSurface,
             shape = bubbleShape(tailAtEnd = true),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(0.88f),
+            // 短消息按内容收窄，长消息最多占 86% 宽，不再每条都拉成整行输入框
+            modifier = Modifier.widthIn(max = maxBubble),
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                 if (text.isNotBlank()) {
@@ -1181,7 +1191,8 @@ private fun AssistantBubble(
     animate: Boolean,
     onRegenerate: () -> Unit = {},
 ) {
-    var shown by remember(msg.id) { mutableStateOf(!animate) }
+    // 用 rememberSaveable：气泡一旦显示过，切 Tab 回来恢复为已显示，绝不重放入场动画
+    var shown by rememberSaveable(msg.id) { mutableStateOf(!animate) }
     LaunchedEffect(msg.id) { if (animate) shown = true }
 
     AnimatedVisibility(
@@ -1228,12 +1239,13 @@ private fun AssistantBubble(
                 SubmissionCards(submitted)
                 if (msg.content.isNotBlank()) Spacer(Modifier.size(14.dp))
             }
+            // 思考过程放在回答上方，终端风低亮度等宽字体，默认展开、可收起
+            if (!msg.reasoning.isNullOrBlank()) ReasoningCollapsed(msg.reasoning)
             // 无卡片、无背景、无边框：文字直接落在页面上
             // 长按可选中，调系统文字工具栏（复制/全选/分享）
             SelectionContainer {
                 MarkdownContent(msg.content, mdRadius)
             }
-            if (!msg.reasoning.isNullOrBlank()) ReasoningCollapsed(msg.reasoning)
             if (stats != null || msg.content.isNotBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
@@ -1259,8 +1271,19 @@ private fun AssistantBubble(
                             modifier = Modifier.weight(1f),
                         )
                     } ?: Spacer(Modifier.weight(1f))
-                    // 这条回答的操作：重新思考（只在这一轮结束后出现，流式中不显示）
+                    // 这条回答的操作：复制 / 重新思考（只在这一轮结束后出现，流式中不显示）
                     if (msg.content.isNotBlank()) {
+                        val ctx = LocalContext.current
+                        MessageAction(text = "复制") {
+                            val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                as android.content.ClipboardManager
+                            cm.setPrimaryClip(
+                                android.content.ClipData.newPlainText("message", msg.content)
+                            )
+                            android.widget.Toast.makeText(
+                                ctx, "已复制", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
                         IconButton(
                             onClick = onRegenerate,
                             modifier = Modifier.size(30.dp),
@@ -1281,236 +1304,137 @@ private fun AssistantBubble(
 
 @Composable
 private fun ReasoningCollapsed(reasoning: String) {
-    var expanded by remember { mutableStateOf(false) }
-    TextButton(onClick = { expanded = !expanded }) {
-        Text(if (expanded) "收起思维链" else "查看思维链", style = MaterialTheme.typography.labelSmall)
-    }
-    if (expanded) {
-        Surface(
-            color = MaterialTheme.colorScheme.tertiaryContainer,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.widthIn(max = 340.dp),
+    // 默认展开：思考过程不随流式结束被丢弃，按终端风低亮度等宽字体留在回答上方
+    var expanded by remember { mutableStateOf(true) }
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        TextButton(
+            onClick = { expanded = !expanded },
+            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
         ) {
             Text(
-                text = reasoning,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(10.dp),
+                text = if (expanded) "收起思考过程" else "展开思考过程",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.60f),
             )
         }
-    }
-}
-
-/**
- * 实时执行区：只显示"正在做什么"（含思维链）。
- * 正文由 StreamingAnswer 在主气泡位置流式长出来，两者不重复。
- */
-@Composable
-private fun ThoughtPanel(thoughts: List<AgentThought>, showReasoning: Boolean) {
-    if (thoughts.isEmpty()) return
-
-    // 只看最后一轮：多步执行时把历史轮的思考拼接起来会显得"一直在重复同一句"
-    val reasoningText = thoughts.takeLastWhile { it.type == "reasoning" }
-        .joinToString("") { it.content }
-    val latestProgress = thoughts.lastOrNull { it.type == "progress" }
-    val latestToolCall = thoughts.lastOrNull { it.type == "tool_call" || it.type == "command" }
-
-    val cursor = rememberInfiniteTransition(label = "cursor")
-    val cursorAlpha by cursor.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.2f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "cursorAlpha",
-    )
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        if (expanded) {
             Text(
-                text = "▍",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                modifier = Modifier
-                    .blur(5.dp)
-                    .alpha(cursorAlpha),
-            )
-            Text(
-                text = when {
-                    latestProgress != null -> latestProgress.content
-                    latestToolCall != null ->
-                        "使用了 ${latestToolCall.toolName ?: latestToolCall.content.take(20)} · 执行中"
-                    else -> "思考中…"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
-                modifier = Modifier.padding(start = 8.dp),
-            )
-        }
-
-        if (showReasoning && reasoningText.isNotBlank()) {
-            Text(
-                text = reasoningText.trim(),
-                style = MaterialTheme.typography.labelSmall,
+                text = reasoning.trim(),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 18.sp,
+                ),
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
-                modifier = Modifier.padding(start = 13.dp, top = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
             )
         }
     }
 }
 
-/** 流式阶段的块：文字段 / 代码段（代码段允许"还没闭合"）。 */
-private sealed class StreamBlock {
-    data class Text(val content: String) : StreamBlock()
-    data class Code(val lang: String, val code: String, val open: Boolean) : StreamBlock()
-}
-
 /**
- * 流式切块：和 splitMarkdown 的区别是——
- * 遇到 ``` 开了头就算代码块（哪怕还没闭合），所以第一行代码就能进框，
- * 不会先冒出一堆 ``` 和星号，再在结束时"整块变成代码框"。
- */
-private fun splitStreamingMarkdown(text: String): List<StreamBlock> {
-    val out = mutableListOf<StreamBlock>()
-    val textBuf = StringBuilder()
-    val codeBuf = StringBuilder()
-    var inCode = false
-    var lang = ""
-
-    fun flushText() {
-        val t = textBuf.toString()
-        if (t.isNotBlank()) out += StreamBlock.Text(cleanPartialInline(t))
-        textBuf.clear()
-    }
-    fun flushCode(open: Boolean) {
-        out += StreamBlock.Code(lang, codeBuf.toString().trimEnd('\n'), open)
-        codeBuf.clear()
-        if (!open) lang = ""
-    }
-
-    text.lines().forEach { line ->
-        if (line.trimStart().startsWith("```")) {
-            if (inCode) {
-                flushCode(open = false)
-                inCode = false
-            } else {
-                flushText()
-                inCode = true
-                lang = line.trim().removePrefix("```").trim()
-            }
-        } else if (inCode) {
-            if (codeBuf.isNotEmpty()) codeBuf.append('\n')
-            codeBuf.append(line)
-        } else {
-            if (textBuf.isNotEmpty()) textBuf.append('\n')
-            textBuf.append(line)
-        }
-    }
-    if (inCode) {
-        flushCode(open = true)
-    } else {
-        flushText()
-    }
-    return out
-}
-
-/** 流式期间把"还没配对的" ** 和 ` 去掉，别让用户看到半截语法符号。 */
-private fun cleanPartialInline(s: String): String {
-    var t = s
-    // 末尾残留的星号/反引号（正在打，尚未闭合）
-    t = t.replace(Regex("[*`]+$"), "")
-    // 行内 ** 数量为奇数 → 最后一个视为没打完，去掉
-    val boldCount = Regex("\\*\\*").findAll(t).count()
-    if (boldCount % 2 == 1) {
-        val last = t.lastIndexOf("**")
-        if (last >= 0) t = t.removeRange(last, last + 2)
-    }
-    return t
-}
-
-/**
- * 流式正文：按块成形，代码从第一行起就在框里，框随行数往下长。
- * 文字保持无框（和最终回答一致），所以结束时是"接着写完"，不会整块跳变。
+ * 流式输出区：终端风（对齐 DSH 终端里的 AI 输出）。
+ *
+ * - 深度思考：等宽小字、低亮度，逐段出现；正文开始后仍留在上方，不再被丢弃；
+ * - 正文：等宽纯文本原样打印（不解析 Markdown），打字机逐字追加，光标跟在末尾；
+ * - 状态行：思考中 / 正在用的工具，等宽一行。
  */
 @Composable
-private fun StreamingAnswer(text: String, mdRadius: Int) {
-    val blocks = remember(text) { splitStreamingMarkdown(text) }
-    val cursor = rememberInfiniteTransition(label = "cursor")
-    val cursorAlpha by cursor.animateFloat(
+private fun StreamingTerminal(
+    reasoning: String,
+    text: String,
+    showReasoning: Boolean,
+    statusText: String?,
+    progressPercent: Int? = null,
+) {
+    val cursor = rememberInfiniteTransition(label = "caret")
+    val caretAlpha by cursor.animateFloat(
         initialValue = 1f,
-        targetValue = 0.2f,
+        targetValue = 0.15f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700),
+            animation = tween(durationMillis = 620),
             repeatMode = RepeatMode.Reverse,
         ),
-        label = "cursorAlpha",
+        label = "caretAlpha",
     )
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        blocks.forEach { b ->
-            when (b) {
-                is StreamBlock.Text -> if (b.content.isNotBlank()) {
-                    Text(
-                        text = renderMarkdown(b.content),
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                is StreamBlock.Code -> StreamingCodeBox(b.lang, b.code, mdRadius, b.open)
-            }
+        if (showReasoning && reasoning.isNotBlank()) {
+            Text(
+                text = reasoning.trimEnd(),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 18.sp,
+                ),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (text.isNotEmpty() || statusText != null) Spacer(Modifier.height(10.dp))
         }
-        // 光标固定在最后，跟着长
-        Text(
-            text = "▍",
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.primary.copy(alpha = cursorAlpha),
-        )
+        if (statusText != null) {
+            Text(
+                text = "› $statusText",
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            // 下载进度条：有百分比时画一条可视化进度，不再只有一行文本
+            if (progressPercent != null && progressPercent in 0..99) {
+                androidx.compose.material3.LinearProgressIndicator(
+                    progress = { progressPercent / 100f },
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                )
+            }
+            if (text.isNotEmpty()) Spacer(Modifier.height(8.dp))
+        }
+        if (text.isNotEmpty()) {
+            StreamingAnswer(text, caretAlpha)
+        }
     }
 }
 
-/** 流式代码框：和最终代码块同一套外观，逐行长出来。 */
+/**
+ * 流式正文（终端风）：等宽字体 + 原样纯文本，不解析 Markdown，
+ * 逐字追加、光标跟在最后一个字符后面；回答结束后再回到正常气泡排版。
+ */
 @Composable
-private fun StreamingCodeBox(lang: String, code: String, radius: Int, open: Boolean) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(radius.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = lang.ifBlank { "代码" },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                if (open) {
-                    Text(
-                        text = "生成中…",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+private fun StreamingAnswer(text: String, caretAlpha: Float) {
+    val latest by rememberUpdatedState(text)
+    var shown by remember { mutableIntStateOf(0) }
+
+    // 打字机：16ms 一帧往前推，落后越多追得越快，长段落不会明显滞后于生成
+    LaunchedEffect(Unit) {
+        while (true) {
+            val full = latest
+            if (shown > full.length) shown = 0
+            if (shown < full.length) {
+                val backlog = full.length - shown
+                val step = when {
+                    backlog > 320 -> backlog / 2
+                    backlog > 80 -> 12
+                    backlog > 24 -> 5
+                    else -> 1
                 }
+                shown += step.coerceAtMost(backlog)
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Text(
-                text = code,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier
-                    .horizontalScroll(rememberScrollState())
-                    .padding(14.dp),
-            )
+            kotlinx.coroutines.delay(16)
         }
     }
+
+    val visible = text.take(shown.coerceAtMost(text.length))
+    Text(
+        text = buildAnnotatedString {
+            append(visible)
+            withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary.copy(alpha = caretAlpha))) {
+                append("\u258D")
+            }
+        },
+        style = MaterialTheme.typography.bodyMedium.copy(
+            fontFamily = FontFamily.Monospace,
+            lineHeight = 21.sp,
+        ),
+        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.92f),
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 /** 一行小字、低亮度的动作提示。 */
@@ -1964,6 +1888,15 @@ private fun ModelSheet(
     )
 }
 
+/** 思考档位：内部值 OFF/LOW/MIDDLE/MAX → 界面中文。 */
+private fun thinkingLabel(level: String): String = when (level) {
+    "OFF" -> "关闭"
+    "LOW" -> "低"
+    "MIDDLE" -> "中"
+    "MAX" -> "高"
+    else -> level
+}
+
 private fun fmtCtx(tokens: Int): String = when {
     tokens >= 1_000_000 -> "${tokens / 1_000_000}M"
     tokens >= 1024 -> "${tokens / 1024}K"
@@ -1985,10 +1918,38 @@ private fun ToolsSheet() {
 @Composable
 private fun ContextSheet(usage: com.phoneagent.llm.TokenUsage) {
     Text("上下文用量", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-    Column(modifier = Modifier.padding(top = 6.dp)) {
-        Text("输入 tokens：${usage.promptTokens}", style = MaterialTheme.typography.bodySmall)
-        Text("输出 tokens：${usage.completionTokens}", style = MaterialTheme.typography.bodySmall)
-        Text("缓存命中：${(usage.cacheRatio * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+    Text(
+        "最近一次请求的 token 统计",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.outline,
+        modifier = Modifier.padding(top = 2.dp),
+    )
+    Column(
+        modifier = Modifier.padding(top = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        UsageRow("输入", "${usage.promptTokens} tok")
+        UsageRow("输出", "${usage.completionTokens} tok")
+        UsageRow("缓存命中", "${(usage.cacheRatio * 100).toInt()}%")
+        UsageRow("合计", "${usage.totalTokens} tok")
+    }
+}
+
+@Composable
+private fun UsageRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
@@ -2220,252 +2181,6 @@ private fun uriToFilePath(uri: android.net.Uri): String? {
 
 // ================= Markdown =================
 
-private sealed class MdSegment {
-    data class Text(val content: String) : MdSegment()
-    data class Table(val header: List<String>, val rows: List<List<String>>) : MdSegment()
-    data class Code(val lang: String, val code: String) : MdSegment()
-}
-
-private fun isTableSeparator(line: String): Boolean {
-    val t = line.trim()
-    return (t.startsWith("|") || t.contains("|")) &&
-        t.replace("|", "").replace("-", "").replace(" ", "").replace(":", "").isBlank()
-}
-
-private fun splitMarkdown(text: String): List<MdSegment> {
-    val lines = text.lines()
-    val segments = mutableListOf<MdSegment>()
-    var i = 0
-    while (i < lines.size) {
-        val line = lines[i]
-
-        // 代码块 ``` 包裹
-        if (line.trimStart().startsWith("```")) {
-            val lang = line.trim().removePrefix("```").trim()
-            val code = StringBuilder()
-            var j = i + 1
-            while (j < lines.size && !lines[j].trimStart().startsWith("```")) {
-                if (code.isNotEmpty()) code.append('\n')
-                code.append(lines[j])
-                j++
-            }
-            segments += MdSegment.Code(lang, code.toString())
-            i = if (j < lines.size) j + 1 else j
-            continue
-        }
-
-        // 表格
-        if (line.contains('|') && i + 1 < lines.size && isTableSeparator(lines[i + 1])) {
-            val header = line.trim().trim('|').split('|').map { it.trim() }
-            val rows = mutableListOf<List<String>>()
-            var j = i + 2
-            while (j < lines.size) {
-                val dataLine = lines[j].trim()
-                if (dataLine.isBlank() || !(dataLine.startsWith("|") || dataLine.contains('|'))) break
-                rows += dataLine.trim('|').split('|').map { it.trim() }
-                j++
-            }
-            if (rows.isNotEmpty()) {
-                segments += MdSegment.Table(header, rows)
-                i = j
-                continue
-            }
-        }
-
-        // 普通文本段（直到下一个表格/代码块）
-        val buf = StringBuilder(line)
-        var k = i + 1
-        while (k < lines.size) {
-            if (lines[k].trimStart().startsWith("```")) break
-            if (lines[k].contains('|') && k + 1 < lines.size && isTableSeparator(lines[k + 1])) break
-            buf.append('\n').append(lines[k])
-            k++
-        }
-        segments += MdSegment.Text(buf.toString())
-        i = k
-    }
-    return segments
-}
-
-@Composable
-private fun MarkdownContent(text: String, radius: Int) {
-    // 自己带 Column：外层可能被 SelectionContainer 包成 Box，
-    // 直接往父容器吐子节点会让段落/代码块叠在一起。
-    Column(modifier = Modifier.fillMaxWidth()) {
-        splitMarkdown(text).forEach { seg ->
-            when (seg) {
-                is MdSegment.Text -> if (seg.content.isNotBlank()) {
-                    Text(
-                        text = renderMarkdown(seg.content),
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                is MdSegment.Table -> MarkdownTable(seg, radius)
-                is MdSegment.Code -> MarkdownCode(seg, radius)
-            }
-        }
-    }
-}
-
-/** 代码块：实色面板 + 细边框，语言栏与代码分开，避免和正文糊在一起。 */
-@Composable
-private fun MarkdownCode(code: MdSegment.Code, radius: Int) {
-    val ctx = LocalContext.current
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(radius.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = code.lang.ifBlank { "代码" },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "复制",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier
-                        .clickable {
-                            val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                                as android.content.ClipboardManager
-                            cm.setPrimaryClip(android.content.ClipData.newPlainText("code", code.code))
-                            android.widget.Toast.makeText(ctx, "已复制代码", android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                        .padding(vertical = 2.dp, horizontal = 4.dp),
-                )
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Text(
-                text = code.code,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier
-                    .horizontalScroll(rememberScrollState())
-                    .padding(14.dp),
-            )
-        }
-    }
-}
-
-/** 表格：整体圆角包裹，单元格细线分隔。 */
-@Composable
-private fun MarkdownTable(table: MdSegment.Table, radius: Int) {
-    val cols = maxOf(table.header.size, table.rows.maxOfOrNull { it.size } ?: 0)
-    if (cols == 0) return
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(radius.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-    ) {
-        Column {
-            Row(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)) {
-                (0 until cols).forEach { c ->
-                    Text(
-                        text = table.header.getOrNull(c) ?: "",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 8.dp),
-                    )
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            table.rows.forEach { row ->
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    (0 until cols).forEach { c ->
-                        Text(
-                            text = row.getOrNull(c) ?: "",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 7.dp),
-                        )
-                    }
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-        }
-    }
-}
-
-private fun renderMarkdown(text: String): AnnotatedString = buildAnnotatedString {
-    text.lines().forEachIndexed { idx, line ->
-        if (idx > 0) append("\n")
-        when {
-            line.startsWith("### ") -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                append(line.removePrefix("### "))
-            }
-            line.startsWith("## ") -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                append(line.removePrefix("## "))
-            }
-            line.startsWith("# ") -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                append(line.removePrefix("# "))
-            }
-            line.startsWith("- ") || line.startsWith("* ") -> {
-                append("• ")
-                renderInline(line.removePrefix("- ").removePrefix("* "))
-            }
-            else -> renderInline(line)
-        }
-    }
-}
-
-private fun AnnotatedString.Builder.renderInline(line: String) {
-    var remaining = line
-    while (remaining.isNotEmpty()) {
-        val boldStart = remaining.indexOf("**")
-        val codeStart = remaining.indexOf('`')
-        val next = listOfNotNull(
-            boldStart.takeIf { it >= 0 }?.let { "bold" to it },
-            codeStart.takeIf { it >= 0 }?.let { "code" to it },
-        ).minByOrNull { it.second }
-        if (next == null) {
-            append(remaining)
-            break
-        }
-        val (type, start) = next
-        append(remaining.substring(0, start))
-        when (type) {
-            "bold" -> {
-                val end = remaining.indexOf("**", start + 2)
-                if (end >= 0) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append(remaining.substring(start + 2, end))
-                    }
-                    remaining = remaining.substring(end + 2)
-                } else {
-                    append(remaining.substring(start))
-                    break
-                }
-            }
-            else -> {
-                val end = remaining.indexOf('`', start + 1)
-                if (end >= 0) {
-                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) {
-                        append(remaining.substring(start + 1, end))
-                    }
-                    remaining = remaining.substring(end + 1)
-                } else {
-                    append(remaining.substring(start))
-                    break
-                }
-            }
-        }
-    }
-}
 
 /** 气泡形状：跟随主题圆角，仅在尾巴一侧收窄。 */
 @Composable

@@ -29,16 +29,6 @@ data class ModelState(
     val active: ModelProfile? get() = profiles.firstOrNull { it.id == activeId }
 }
 
-/** 添加模型时的预设模板。 */
-data class ModelTemplate(
-    val key: String,
-    val label: String,
-    val baseUrl: String,
-    val model: String,
-    val maxContext: Int,
-    val hint: String,
-)
-
 /**
  * 多模型配置仓储：列表 + 单选生效，支持增删改与快速切换。
  * 旧版单配置（SettingsRepository.baseUrl/apiKey/model）会在首次启动时迁移为一条记录。
@@ -60,6 +50,8 @@ class ModelRepository(
             emptyList()
         } else {
             runCatching { json.decodeFromString<List<ModelProfile>>(raw) }.getOrDefault(emptyList())
+                // 落盘的是密文；读出来解密成明文供请求使用（#14）
+                .map { it.copy(apiKey = com.phoneagent.util.SecretBox.decrypt(it.apiKey)) }
         }
         var activeId = prefs.getString(KEY_ACTIVE, null)
         if (activeId != null && profiles.none { it.id == activeId }) activeId = null
@@ -70,8 +62,10 @@ class ModelRepository(
 
     private fun persist(state: ModelState) {
         _state.value = state
+        // API Key 加密后再落盘（Keystore AES/GCM），内存里仍是明文供请求使用
+        val encrypted = state.profiles.map { it.copy(apiKey = com.phoneagent.util.SecretBox.encrypt(it.apiKey)) }
         prefs.edit()
-            .putString(KEY_LIST, json.encodeToString(listSerializer, state.profiles))
+            .putString(KEY_LIST, json.encodeToString(listSerializer, encrypted))
             .putString(KEY_ACTIVE, state.activeId)
             .apply()
     }
@@ -131,15 +125,5 @@ class ModelRepository(
     companion object {
         private const val KEY_LIST = "model_list"
         private const val KEY_ACTIVE = "active_model"
-
-        /** 添加模型时的模板：填 API Key 即可保存。 */
-        val TEMPLATES: List<ModelTemplate> = listOf(
-            ModelTemplate("DeepSeek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", 1_000_000, "支持 reasoning · 长上下文"),
-            ModelTemplate("Qwen", "通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", 131072, "qwen 系列支持 reasoning"),
-            ModelTemplate("OpenAI", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", 131072, "官方 OpenAI 兼容接口"),
-            ModelTemplate("Zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", 131072, "免费额度较多"),
-            ModelTemplate("Moonshot", "Kimi", "https://api.moonshot.cn/v1", "moonshot-v1-8k", 8192, "长文可改 moonshot-v1-128k"),
-            ModelTemplate("Custom", "自定义", "", "", 131072, "自己填 Base URL 与模型名"),
-        )
     }
 }

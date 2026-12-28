@@ -14,7 +14,7 @@ import androidx.room.RoomDatabase
         LogEntity::class,
         ArtifactEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -60,7 +60,7 @@ abstract class AppDatabase : RoomDatabase() {
                 createSql = "CREATE TABLE IF NOT EXISTS `message` (`id` TEXT NOT NULL, " +
                     "`conversationId` TEXT NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, " +
                     "`imageRefs` TEXT, `reasoning` TEXT, `toolCalls` TEXT, `command` TEXT, `status` TEXT, " +
-                    "`result` TEXT, `attachments` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+                    "`result` TEXT, `toolCallId` TEXT, `attachments` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
                 columns = listOf(
                     ColumnDef("id", "TEXT", true),
                     ColumnDef("conversationId", "TEXT", true),
@@ -72,6 +72,7 @@ abstract class AppDatabase : RoomDatabase() {
                     ColumnDef("command", "TEXT"),
                     ColumnDef("status", "TEXT"),
                     ColumnDef("result", "TEXT"),
+                    ColumnDef("toolCallId", "TEXT"),
                     ColumnDef("attachments", "TEXT"),
                     ColumnDef("createdAt", "INTEGER", true),
                 ),
@@ -227,9 +228,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v5 → v6：消息增加 toolCallId（原生 tool_calls 多轮协议）。 */
+        private val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                ensureSchema(db)
+            }
+        }
+
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "phone_agent.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 // 每次打开再对齐一遍：库里版本号已经是 3、但表结构缺列时，
                 // Room 不会跑迁移也不会校验，只会在查询时抛 “no such column”。
                 // 这里兜住那种情况（幂等，正常库上只是几次 PRAGMA）。

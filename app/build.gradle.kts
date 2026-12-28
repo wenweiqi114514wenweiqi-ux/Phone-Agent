@@ -16,8 +16,8 @@ android {
         // 目标机型 OPPO Find X9 / Android 17(API 37)：
         // 骨架阶段先对齐 API 36 保证构建稳定，API 37 正式版发布后升 compileSdk/targetSdk。
         targetSdk = 36
-        versionCode = 90
-        versionName = "1.0.16"
+        versionCode = 101
+        versionName = "1.0.17-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -81,6 +81,12 @@ dependencies {
 
     // OCR 文字识别（ML Kit，离线本地识别，支持中文+拉丁）
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+
+    // 内置文档/压缩组件包：PDF 读写、tar/7z 归档（纯 JVM，不依赖 shell）
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("org.apache.commons:commons-compress:1.27.1")
+    // commons-compress 的 7z/LZMA2 编码依赖；不打进来会在运行时找不到 FilterOptions
+    implementation("org.tukaani:xz:1.10")
 
     testImplementation("junit:junit:4.13.2")
 }

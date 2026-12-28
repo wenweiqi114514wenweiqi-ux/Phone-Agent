@@ -13,7 +13,11 @@ import com.phoneagent.llm.ChatMessage
 import com.phoneagent.llm.FunctionSpec
 import com.phoneagent.llm.LlmConfig
 import com.phoneagent.llm.LlmGateway
+import com.phoneagent.llm.OutFunction
+import com.phoneagent.llm.OutToolCall
 import com.phoneagent.llm.ToolSpec
+import com.phoneagent.data.ModelProfile
+import com.phoneagent.exec.RootShell
 import com.phoneagent.data.ModelRepository
 import com.phoneagent.component.TestComponentManager
 import com.phoneagent.memory.MemoryRepository
@@ -29,10 +33,14 @@ import kotlinx.serialization.json.put
 import com.phoneagent.tools.ToolRegistry
 import com.phoneagent.tools.ToolSelector
 import com.phoneagent.tools.ToolRisk
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
 import java.util.UUID
 
 /** 工作区上下文：root 为根目录绝对路径；readonly=true 时禁止写/删/下载。 */
@@ -179,59 +187,76 @@ class AgentController(
         // 3. 会话历史（含刚插入的用户消息）
         // DeepSeek 推理模式要求多轮对话中每条 assistant 消息都必须回传 reasoning_content（空串也行，不能 null）
         val thinking = settings.deepThinking
-        val recentRows = messageDao.recentByConversation(conversationId, 40)
-        // 按上下文长度粗估裁剪：中文约 1.6 字符 / token，预留 1500 token 给系统提示词与工具清单
-        val charBudget = ((effectiveContext - 1500).coerceAtLeast(1024)) * 2
+        // 不再按「条数」截断历史：上下文只由下面的 token 预算（charBudget）决定，
+        // 条数上限只会把短消息提前截死（且工具流水会占行）。5000 仅是防一次性读爆的兜底。
+        val recentRows = messageDao.recentByConversation(conversationId, 5000)
+
+        // 4.1 当前启用的工具清单（先算，供上下文预算扣除 schema 体积）
+        // 不再把 66 个工具全部塞进每次请求：按本轮意图保留高频核心 + 相关分组。
+        val selectionText = buildString {
+            append(userText)
+            append('\n')
+            append(recentRows.filter { it.role == "user" }.takeLast(4).joinToString("\n") { it.content.take(300) })
+        }
+        val tools = ToolSelector.select(registry.enabledTools(), selectionText).map { it.toToolSpec() }
+
+        // 按上下文长度粗估裁剪（中文约 1.6 字符/token，按 2 字符/token 保守估）。
+        // 预算先扣除系统提示词 + 工具 schema + 收尾预留，再裁历史；
+        // 且先过滤工具流水/系统气泡再裁，避免预算花在会被丢的行上。
+        val systemChars = buildSystemPrompt(memoryBlock, checklist).length + workspacePrompt(workspace).length
+        val schemaChars = tools.sumOf {
+            it.function.name.length + it.function.description.length + it.function.parameters.toString().length
+        }
+        val charBudget = (((effectiveContext - 3000).coerceAtLeast(1024)) * 2 - systemChars - schemaChars)
+            .coerceAtLeast(2048)
         val kept = mutableListOf<MessageEntity>()
         var used = 0
         for (row in recentRows.asReversed()) {
+            // 只把用户话语、助手最终回答、原生 tool 结果当历史；系统气泡与文本工具流水不进上下文
+            if (row.role != "user" && row.role != "assistant" && row.role != "tool") continue
+            if (row.role != "tool" && isToolStep(row)) continue
             val cost = row.content.length + 24
             if (kept.isNotEmpty() && used + cost > charBudget) break
             kept.add(row)
             used += cost
         }
         val history = kept.asReversed()
-            // 只把「用户说的话」和「助手给的最终回答」当历史。
-            // UI 的系统气泡（切换工作区等）与每步工具流水不是对话，混进去会让模型看到伪指令、
-            // 误以为某件事已经做过，或模仿上一轮的措辞。
-            .filter { it.role == "user" || it.role == "assistant" }
-            .filterNot { isToolStep(it) }
-            .map {
-                val withAttachments = if (it.role == "user") {
-                    val atts = AttachmentCodec.decode(it.attachments)
-                    val base = if (it.content.isBlank() && atts.isNotEmpty()) {
-                        "（用户只发了附件，没有补充文字）"
-                    } else {
-                        it.content
+            .map { row ->
+                when {
+                    row.role == "tool" -> ChatMessage(
+                        role = "tool",
+                        content = row.content,
+                        toolCallId = row.toolCallId,
+                    )
+                    row.role == "user" -> {
+                        val atts = AttachmentCodec.decode(row.attachments)
+                        val base = if (row.content.isBlank() && atts.isNotEmpty()) {
+                            "（用户只发了附件，没有补充文字）"
+                        } else {
+                            row.content
+                        }
+                        ChatMessage(role = "user", content = base + AttachmentCodec.promptBlock(atts))
                     }
-                    base + AttachmentCodec.promptBlock(atts)
-                } else {
-                    it.content
+                    else -> ChatMessage(
+                        role = "assistant",
+                        content = row.content,
+                        // 原生 tool_calls 声明回传，保证多轮协议完整（assistant 调用 + tool 结果成对）
+                        toolCalls = row.toolCalls?.let { tc ->
+                            runCatching { json.decodeFromString(ListSerializer(OutToolCall.serializer()), tc) }.getOrNull()
+                        },
+                        // reasoning 一律不参与多轮上下文：DB 保留给 UI 展开；DeepSeek 思考模式用空串占位。
+                        reasoningContent = if (thinking) "" else null,
+                    )
                 }
-                ChatMessage(
-                    role = it.role,
-                    content = withAttachments,
-                    // reasoning 一律不参与多轮上下文：DB 里保留给 UI 展开，
-                    // 但回传原文会让模型沿着上一轮的思路继续写，造成"跨轮套用思考"。
-                    // DeepSeek 思考模式下字段必须存在，用空串占位。
-                    reasoningContent = if (thinking && it.role == "assistant") "" else null,
-                )
             }
             .toMutableList()
 
-        // 4. 当前启用的工具清单
-        // 不再把 66 个工具全部塞进每次请求：按本轮意图保留高频核心 + 相关分组。
-        // 工具页仍显示全部；用户自定义工具始终保留；正文点名某个工具也会保留。
-        val selectionText = buildString {
-            append(userText)
-            append('\n')
-            append(history.filter { it.role == "user" }.takeLast(2).joinToString("\n") { it.content.take(300) })
-        }
-        val tools = ToolSelector.select(registry.enabledTools(), selectionText).map { it.toToolSpec() }
-
         // 5. 多步 Agent 循环
         var lastResult = ""
-        var lastReasoning = ""
+        // 本轮是否真正执行过工具：收尾是否需要补总结用它判定，不再靠字符串启发式
+        var executedTools = false
+        // 本轮所有步骤的深度思考（中途工具步骤的思考也保留，结束后一起挂到最终回答上展示）
+        val reasoningParts = mutableListOf<String>()
         val completedSteps = mutableListOf<String>()
         // 本轮改动过 / 提交过的文件（结束时据此补一张提交卡，模型忘记调 submit_file 也能交出来）
         val touchedThisRun = mutableListOf<String>()
@@ -305,21 +330,51 @@ class AgentController(
             val toolCalls = thoughts.filter { it.type == "tool_call" }
             val text = thoughts.filter { it.type == "text" }.joinToString("") { it.content }
             val reasoningText = thoughts.filter { it.type == "reasoning" }.joinToString("") { it.content }
+            if (reasoningText.isNotBlank()) reasoningParts += reasoningText.trim()
 
             if (toolCalls.isEmpty()) {
                 lastResult = text
-                lastReasoning = reasoningText
                 break
             }
 
-            // 6. 解析首个工具调用 → 安全裁决
-            val call = toolCalls.first()
+            // 6. 原生 tool_calls：先把 assistant 的调用声明回传 + 落库（多轮协议成对），
+            //    再逐个执行并以 role=tool 回传结果；文本回退协议仍走 assistant 步骤行。
+            val nativeCalls = toolCalls.filter { it.callId != null }
+            if (nativeCalls.isNotEmpty()) {
+                val outCalls = nativeCalls.map {
+                    OutToolCall(
+                        id = it.callId!!,
+                        function = OutFunction(name = it.toolName.orEmpty(), arguments = it.content),
+                    )
+                }
+                history += ChatMessage(
+                    role = "assistant", content = text, toolCalls = outCalls,
+                    reasoningContent = if (thinking) "" else null,
+                )
+                runCatching {
+                    messageDao.insert(
+                        MessageEntity(
+                            id = UUID.randomUUID().toString(),
+                            conversationId = conversationId,
+                            role = "assistant",
+                            content = text,
+                            toolCalls = json.encodeToString(ListSerializer(OutToolCall.serializer()), outCalls),
+                            createdAt = System.currentTimeMillis(),
+                        )
+                    )
+                }
+            }
+
+            var abortRound = false
+            // 并行 tool_calls 全部执行（不再只跑第一个），逐个回传结果
+            for (call in toolCalls) {
             val parsed = try {
                 parser.parse(call.toolName.orEmpty(), parseArgs(call.content))
             } catch (e: IllegalArgumentException) {
                 val err = "工具调用解析失败: ${e.message}"
                 messageDao.insert(assistantMessage(conversationId, err, command = call.content))
                 lastResult = err
+                abortRound = true
                 break
             }
 
@@ -334,6 +389,7 @@ class AgentController(
                 val refused = "已按安全策略拒绝执行 ${parsed.tool.name}"
                 messageDao.insert(assistantMessage(conversationId, refused, command = describe(parsed), status = "refused"))
                 lastResult = refused
+                abortRound = true
                 break
             }
 
@@ -376,25 +432,25 @@ class AgentController(
             }
 
             // 8. 执行（Shizuku 或 API）
-            // 下载类工具：注入进度回调 → 实时推送"正在下载 xx%"事件，UI 可看到运行状态
+            // 下载类工具：按调用注入进度回调 → 实时推送"正在下载 xx%"事件（含百分比供进度条）
             val isDownload = parsed.tool.name == "file_download"
+            var downloadBytes = 0L
+            val progressCb: ((Int, Long) -> Unit)? = if (isDownload) { percent, bytes ->
+                downloadBytes = bytes
+                val kb = bytes / 1024
+                val progText = if (percent >= 0) "正在下载 $percent%（${kb} KB）…" else "正在下载 ${kb} KB…"
+                onThought(AgentThought("progress", progText, toolName = parsed.tool.name, percent = percent))
+            } else null
+            if (isDownload) onThought(AgentThought("progress", "开始下载…", toolName = parsed.tool.name))
+            val result = executor.execute(parsed, progressCb)
             if (isDownload) {
-                onThought(AgentThought("progress", "开始下载…", toolName = parsed.tool.name))
-                executor.onProgress = { percent, bytes ->
-                    val kb = bytes / 1024
-                    val text = if (percent >= 0) "正在下载 $percent%（${kb} KB）…" else "正在下载 ${kb} KB…"
-                    onThought(AgentThought("progress", text, toolName = parsed.tool.name))
-                }
-            }
-            val result = executor.execute(parsed)
-            if (isDownload) {
-                executor.onProgress = null
                 if (result.ok) {
-                    onThought(AgentThought("progress", "下载完成 ✓", toolName = parsed.tool.name))
+                    onThought(AgentThought("progress", "下载完成 ✓", toolName = parsed.tool.name, percent = 100))
                 } else {
                     onThought(AgentThought("progress", "下载失败：${result.error ?: "未知错误"}", toolName = parsed.tool.name))
                 }
             }
+            executedTools = true
             // 记录“这次对话被改过的文件”：只记路径与大小，不复制文件
             if (result.ok && parsed.tool.name in WRITE_TOOLS) {
                 val touched = pathArgName(parsed.tool.name)
@@ -423,11 +479,32 @@ class AgentController(
             val commandText = describe(parsed)
             val resultText = "步骤${step + 1}：工具 ${parsed.tool.name} " +
                 (if (result.ok) "执行成功" else "执行失败：${result.error ?: result.output}") +
-                (if (result.output.isNotBlank()) "\n输出：${result.output.take(2000)}" else "")
+                (if (result.output.isNotBlank()) "\n输出：${result.output.take(4000)}" else "") +
+                // 下载进度落库：回看会话时能看到当时下载到 100% / 多大，而不只是 live 文本
+                (if (isDownload && result.ok) "\n下载进度：100%（${downloadBytes / 1024} KB）" else "")
 
-            messageDao.insert(
-                assistantMessage(conversationId, resultText, command = commandText, status = if (result.ok) "ok" else "error", result = result.output.take(2000))
-            )
+            if (call.callId != null) {
+                // 原生协议：role=tool + tool_call_id，与上面的 assistant.tool_calls 成对
+                messageDao.insert(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = conversationId,
+                        role = "tool",
+                        content = resultText,
+                        toolCallId = call.callId,
+                        command = commandText,
+                        status = if (result.ok) "ok" else "error",
+                        result = result.output.take(4000),
+                        createdAt = System.currentTimeMillis(),
+                    )
+                )
+                history += ChatMessage(role = "tool", content = resultText, toolCallId = call.callId)
+            } else {
+                messageDao.insert(
+                    assistantMessage(conversationId, resultText, command = commandText, status = if (result.ok) "ok" else "error", result = result.output.take(4000))
+                )
+                history += ChatMessage("assistant", resultText, reasoningContent = if (thinking) "" else null)
+            }
             // 工具失败属于本轮对话的执行结果：已经作为 error 步骤显示在聊天里，
             // 也会回传给模型修正参数/重试。不要写进「设置 → 运行日志」，
             // 否则网络失败、ping 不通这类正常工具错误会一直堆在软件日志里。
@@ -439,7 +516,7 @@ class AgentController(
                         userQuery = userText,
                         command = commandText,
                         status = if (result.ok) "ok" else "error",
-                        result = result.output.take(2000),
+                        result = result.output.take(4000),
                         createdAt = System.currentTimeMillis(),
                     )
                 )
@@ -447,19 +524,22 @@ class AgentController(
 
             completedSteps += "$commandText → ${if (result.ok) "成功" else "失败：${result.error ?: "未知"}"}"
             lastResult = resultText
-            history += ChatMessage("assistant", resultText, reasoningContent = if (thinking) "" else null)
+            }
+            if (abortRound) break
         }
 
         // 8. 如果循环结束时 lastResult 不是有效文本回答（工具结果 / DSML 工具调用 / 空），
         //    补一次不带 tools 的最终总结调用，强制模型输出纯文本回答
         val cleaned = stripToolCallArtifacts(lastResult)
-        val needsFinalSummary = lastResult.startsWith("步骤")
-            || lastResult.startsWith("已按安全策略拒绝")
-            || lastResult.startsWith("工具调用解析失败")
-            || lastResult.contains("<|DSML|>")
-            || lastResult.contains("invoke name=")
-            || lastResult.contains("calls>")
-            || cleaned.isBlank()
+        // 结构化判定：执行过工具且最后停留在工具结果/拒绝/解析失败/残留调用格式时才补总结；
+        // 模型已给出正常文本回答（executedTools 但 cleaned 非工具文本）不再多余补一次调用。
+        val toolish = lastResult.startsWith("步骤") ||
+            lastResult.startsWith("已按安全策略拒绝") ||
+            lastResult.startsWith("工具调用解析失败") ||
+            lastResult.contains("<|DSML|>") ||
+            lastResult.contains("invoke name=") ||
+            lastResult.contains("calls>")
+        val needsFinalSummary = cleaned.isBlank() || (executedTools && toolish)
         if (needsFinalSummary) {
             val messages = buildList {
                 add(ChatMessage("system", buildSystemPrompt(memoryBlock, checklist) + workspacePrompt(workspace)))
@@ -487,7 +567,7 @@ class AgentController(
                 val finalReasoning = finalThoughts.filter { it.type == "reasoning" }.joinToString("") { it.content }
                 if (finalText.isNotBlank()) {
                     lastResult = finalText
-                    lastReasoning = finalReasoning
+                    if (finalReasoning.isNotBlank()) reasoningParts += finalReasoning.trim()
                 } else {
                     // 总结调用也只返回了工具调用格式：从最后一步结果里提取有用信息做兜底
                     val lastStepOutput = history.lastOrNull { it.content.startsWith("步骤") }
@@ -522,7 +602,7 @@ class AgentController(
                 conversationId = conversationId,
                 role = "assistant",
                 content = lastResult,
-                reasoning = if (thinking) lastReasoning else lastReasoning.ifBlank { null },
+                reasoning = reasoningParts.joinToString("\n\n").ifBlank { null },
                 createdAt = System.currentTimeMillis(),
             )
         )
@@ -668,7 +748,7 @@ class AgentController(
 
     /** 用户这句话是否在指"以前/上次/习惯"——是才注入长期记忆。 */
     private fun mentionsPast(text: String): Boolean =
-        PAST_CUES.any { text.contains(it) }
+        PAST_CUES.any { text.contains(it) } || FOLLOWUP_CUES.any { text.contains(it) }
 
     private fun pathArgName(name: String): String? = when (name) {
         "file_stat", "file_cat", "file_read", "file_tail", "file_du", "file_wc",
@@ -1057,11 +1137,17 @@ class AgentController(
         }
     }
 
+
     companion object {
         /** 指代"过去"的词：出现任何一个才把长期记忆注入提示词。 */
         private val PAST_CUES = listOf(
             "之前", "上次", "上回", "以前", "早先", "曾经", "记得", "我说过", "你记得",
             "习惯", "照旧", "老样子", "老规矩", "还是按", "继续上", "记忆", "备忘",
+        )
+
+        /** 承接上文的 follow-up 线索：也召回记忆，避免"继续/剩下的/刚才"漏召。 */
+        private val FOLLOWUP_CUES = listOf(
+            "继续", "接着", "然后", "还有", "剩下", "剩余", "刚才", "刚刚", "上面", "前述", "列出", "看看",
         )
 
         /** 需要做路径沙箱解析的文件工具。 */
@@ -1071,6 +1157,9 @@ class AgentController(
             "file_grep", "file_base64", "doc_extract_text", "file_list", "file_find",
             "file_download", "ocr_image", "image_describe", "submit_file",
             "doc_write", "sheet_write", "ppt_write", "sheet_read", "file_zip", "file_unzip",
+            "archive_create", "archive_extract", "archive_list",
+            "pdf_info", "pdf_text", "pdf_merge", "pdf_split", "pdf_to_images",
+            "image_info", "image_convert", "image_resize", "image_crop", "image_compress",
         )
 
         /** 只读工作区下禁止的写/删/下载类工具。 */
@@ -1078,6 +1167,9 @@ class AgentController(
             "file_mkdir", "file_touch", "file_remove", "file_write", "file_append",
             "file_move", "file_copy", "file_chmod", "file_download",
             "doc_write", "sheet_write", "ppt_write",
+            "archive_create", "archive_extract",
+            "pdf_merge", "pdf_split", "pdf_to_images", "pdf_text",
+            "image_convert", "image_resize", "image_crop", "image_compress",
         )
 
         /** 与 docs/system_prompt.md 保持同步（开发期以代码为准，文档为参考）。 */
@@ -1102,7 +1194,9 @@ class AgentController(
             - 读 Excel：sheet_read(path, sheet)。直接返回制表符表格，不要再解压去看 sheet1.xml，也不要靠猜。
             - 写 PPT：ppt_write(path, slides)。每页用单独一行 --- 分隔，每页第一行是标题，其余每行一条要点；一页最多 12 条、总共 50 页。
             - 上面两个工具生成的 docx/xlsx 结构一定正确，**不要再手工拼 [Content_Types].xml + ZIP**，也不要自己实现 CRC32。
-            - 打包/解压其它文件：file_zip、file_unzip、file_zip_list。它们是 App 内置能力，不需要 shell 里有 zip 命令；判断工具有没有用工具清单，不要靠 which/type。
+            - 打包/解压其它文件：file_zip、file_unzip、file_zip_list 只处理 ZIP；tar/tar.gz/7z 用 archive_create、archive_extract、archive_list。它们都是 App 内置能力，不需要 shell 里有 zip/7z 命令；判断工具有没有用工具清单，不要靠 which/type。
+            - PDF：pdf_info 看页数/加密，pdf_text 提文本（可写 txt），pdf_merge 合并，pdf_split 拆页，pdf_to_images 渲染 PNG。不要假设设备有 pdftotext/qpdf。
+            - 图片：image_info 看尺寸，image_convert 转格式，image_resize 缩放，image_crop 裁剪，image_compress 压到指定 KB。不要假设设备有 ImageMagick；这些工具在主进程里用 Android 编解码完成。
             - file_zip 只传一个目录时，目录里的文件会被放到压缩包根目录（不会多套一层目录名）。自己打 Office 包时 src 要传构建目录本身，否则 Word/Excel 会判定文件损坏。
             - 只有 doc_write / sheet_write 覆盖不了的复杂排版（图表、多 sheet、PPT），才退回「写 XML 目录 + file_zip」的老办法；pptx 也可以用 file_zip，但必须先 file_zip_list 核对部件在根目录。
             - tar/gzip 与 ZIP 不通用；没有 zip 命令不影响生成 Office 文件。

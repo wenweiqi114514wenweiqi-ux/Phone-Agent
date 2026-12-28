@@ -18,16 +18,52 @@ class ShellUserService : IShellService.Stub() {
      */
     private val maxOutputChars = 500000
 
+    /** 单条命令最长执行时间：超时强杀，避免挂起命令永久占死 Binder 线程。 */
+    private val timeoutMs = 120_000L
+
     override fun exec(command: String): String {
         return try {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
-            val output = process.inputStream.bufferedReader().readText()
-            val error = process.errorStream.bufferedReader().readText()
-            process.waitFor()
+            // 合并 stderr 到 stdout：避免"先读满 stdout 再读 stderr"时
+            // stderr 写满管道缓冲导致进程阻塞、读端死锁。
+            val process = ProcessBuilder("sh", "-c", command)
+                .redirectErrorStream(true)
+                .start()
+
+            val sb = StringBuilder()
+            var truncated = false
+            // 独立线程读输出：边读边截断，超上限后继续排空管道（丢弃），
+            // 既不让进程因管道写满而阻塞，也不把超大输出全量堆进内存。
+            val reader = Thread {
+                process.inputStream.bufferedReader().use { r ->
+                    val buf = CharArray(8192)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n < 0) break
+                        if (!truncated) {
+                            if (sb.length + n > maxOutputChars) {
+                                sb.append(buf, 0, maxOutputChars - sb.length)
+                                truncated = true
+                            } else {
+                                sb.append(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            }
+            reader.isDaemon = true
+            reader.start()
+
+            val finished = process.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                reader.join(1500)
+                return "ERROR(timeout): 命令超过 ${timeoutMs / 1000}s 未结束，已强制终止\n$sb"
+            }
+            reader.join(1500)
             val code = process.exitValue()
-            val raw = if (code == 0) output else "ERROR($code): $error\n$output"
-            if (raw.length > maxOutputChars) {
-                raw.take(maxOutputChars) + "\n... [输出已截断，原始 ${raw.length} 字符]"
+            val raw = if (code == 0) sb.toString() else "ERROR($code): $sb"
+            if (truncated) {
+                raw + "\n... [输出已截断，超过 $maxOutputChars 字符]"
             } else {
                 raw
             }

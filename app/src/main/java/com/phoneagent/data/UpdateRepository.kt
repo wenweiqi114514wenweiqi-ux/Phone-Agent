@@ -83,6 +83,9 @@ class UpdateRepository(
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var downloadJob: kotlinx.coroutines.Job? = null
+    @Volatile
+    private var activeCall: okhttp3.Call? = null
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -195,7 +198,16 @@ class UpdateRepository(
             return
         }
         if (_state.value.progress != null) return
-        scope.launch { download(release, url) }
+        downloadJob = scope.launch { download(release, url) }
+    }
+
+    /** 取消正在进行的更新下载（#23）：掐断协程与 OkHttp call。 */
+    fun cancelDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        activeCall?.cancel()
+        activeCall = null
+        _state.update { it.copy(progress = null, hint = "已取消下载") }
     }
 
     /** 「暂不更新」：记住这个版本，不再弹同一个；勾了"不再提示 beta"就关掉 beta 通道。 */
@@ -232,7 +244,9 @@ class UpdateRepository(
         try {
             withContext(Dispatchers.IO) {
                 val request = Request.Builder().url(url).header("User-Agent", "PhoneAgent-Updater").build()
-                client.newCall(request).execute().use { resp ->
+                val call = client.newCall(request)
+                activeCall = call
+                call.execute().use { resp ->
                     if (resp.code == 403 || resp.code == 404) {
                         if (release.versionCode in 1..installedCode()) {
                             _prompt.value = null
@@ -266,6 +280,7 @@ class UpdateRepository(
                 if (part.length() <= 0) throw UpdateException("下载到的文件是空的")
                 if (target.exists()) target.delete()
                 if (!part.renameTo(target)) throw UpdateException("无法保存安装包")
+                activeCall = null
             }
             AppLog.info("Update", "已下载 ${release.versionLabel}：${target.length()} B")
             _state.update {
@@ -308,6 +323,13 @@ class UpdateRepository(
             _state.update { it.copy(hint = "安装包不存在，请重新下载") }
             return
         }
+        // 完整性校验（#13）：下载包签名必须与当前已安装应用一致，防止被替换成恶意包
+        if (!signaturesMatch(file)) {
+            runCatching { file.delete() }
+            _state.update { it.copy(hint = "安装包签名与本应用不一致，已作废，请从官方 Release 重新下载", downloadedPath = null) }
+            AppLog.env("Update", "安装包签名校验失败，已删除")
+            return
+        }
         if (!appContext.packageManager.canRequestPackageInstalls()) {
             _state.update { it.copy(hint = "需要先允许「安装未知应用」，已打开设置") }
             runCatching {
@@ -334,12 +356,24 @@ class UpdateRepository(
             )
             _prompt.value = null
         }.onFailure {
-            AppLog.error("Update", "调起安装器失败：${it.message}", it)
+            AppLog.env("Update", "调起安装器失败：${it.message}", it)
             _state.update { s -> s.copy(hint = "调起安装器失败：${it.message}") }
         }
     }
 
     // ---------------- 网络 ----------------
+
+    /** 比较下载 APK 与已安装应用的签名证书是否一致。 */
+    @Suppress("DEPRECATION", "PackageManagerGetSignatures")
+    private fun signaturesMatch(file: File): Boolean = runCatching {
+        val pm = appContext.packageManager
+        val archive = pm.getPackageArchiveInfo(file.absolutePath, android.content.pm.PackageManager.GET_SIGNATURES)
+            ?: return false
+        val installed = pm.getPackageInfo(appContext.packageName, android.content.pm.PackageManager.GET_SIGNATURES)
+        val a = archive.signatures?.map { it.toByteArray().toList() }?.toSet() ?: return false
+        val b = installed.signatures?.map { it.toByteArray().toList() }?.toSet() ?: return false
+        a.isNotEmpty() && a == b
+    }.getOrDefault(false)
 
     private data class Fetched(val releases: List<RemoteRelease>, val cached: Boolean)
 

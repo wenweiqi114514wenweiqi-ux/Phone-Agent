@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    明文 HTTP 策略
+
+    Android 9（API 28）起默认禁止明文 HTTP。PhoneAgent 需要连接用户自建的
+    本地 / 内网模型服务（MLC-LLM、Ollama、vLLM、LM Studio、llama.cpp 等），
+    这些地址是运行时才填的局域网 IP（192.168.x / 10.x / 172.16-31.x…），
+    编译期无法穷举，所以平台层必须放开 cleartext，否则 OkHttp 会直接抛
+    "CLEARTEXT communication to x.x.x.x not permitted by network security policy"。
+
+    真正的限制放在 App 层 com.phoneagent.llm.EndpointGuard 里执行：
+      · http:// 只允许 回环地址 / 私有网段 / 169.254 链路本地 / *.local / 单段主机名；
+      · http:// 指向公网域名或公网 IP 时直接拒绝，并提示改用 https://；
+      · https:// 不受限制。
+
+    这里保持 system 信任锚点，不额外信任用户证书（避免被中间人抓包）。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

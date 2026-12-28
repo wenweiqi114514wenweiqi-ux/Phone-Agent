@@ -1,6 +1,8 @@
 package com.phoneagent.ui.settings
 
 import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,10 +33,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.phoneagent.component.BuiltinPackSelfTest
+import com.phoneagent.component.FfmpegComponent
 import com.phoneagent.component.TestComponentManager
 import com.phoneagent.di.AppContainer
 import com.phoneagent.util.StorageAccess
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 设置 → 测试性功能 → 测试组件。
@@ -51,14 +57,28 @@ fun TestComponentsPage(
     val manager = container.testComponents
     val settings = container.settings
     val state by manager.state.collectAsState()
+    val ffState by manager.ffmpeg.state.collectAsState()
     val scope = rememberCoroutineScope()
     var auto by remember { mutableStateOf(settings.testComponentsAuto) }
+    var ffEnabled by remember { mutableStateOf(settings.ffmpegCreatorEnabled) }
     var showUninstall by remember { mutableStateOf(false) }
+    var showFfmpegUninstall by remember { mutableStateOf(false) }
     var showCleanAll by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
+    var ffResult by remember { mutableStateOf<String?>(null) }
+    var pdfResult by remember { mutableStateOf<String?>(null) }
+    var archiveResult by remember { mutableStateOf<String?>(null) }
+    var imageResult by remember { mutableStateOf<String?>(null) }
+    val packLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            ffResult = null
+            scope.launch { manager.ffmpeg.install(uri) }
+        }
+    }
 
     LaunchedEffect(Unit) {
         manager.refresh()
+        manager.ffmpeg.refresh()
         if (settings.testComponentsAuto && manager.state.value.status == TestComponentManager.Status.NOT_INSTALLED) {
             manager.prepare()
         }
@@ -179,6 +199,118 @@ fun TestComponentsPage(
             }
         }
 
+        CardTitle("创作者组件", trailing = "默认关闭，按需导入")
+        SettingsCard {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.medium) {
+                        Text(
+                            "FF",
+                            style = MaterialTheme.typography.titleMedium,
+                             fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.padding(start = 12.dp).weight(1f)) {
+                        Text("FFmpeg + ffprobe", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            ffState.message.ifBlank { "普通用户无需下载；导入后才会安装" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = ffEnabled,
+                        onCheckedChange = { on ->
+                            ffEnabled = on
+                            settings.ffmpegCreatorEnabled = on
+                            manager.ffmpeg.setEnabled(on)
+                            if (on) scope.launch { manager.ffmpeg.refresh() }
+                        },
+                    )
+                }
+
+                if (ffState.status == FfmpegComponent.Status.PREPARING) {
+                    Spacer(Modifier.height(12.dp))
+                    val p = ffState.progress
+                    if (p == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                }
+                if (ffState.detail.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(ffState.detail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    when (ffState.status) {
+                        FfmpegComponent.Status.READY -> {
+                            TextButton(onClick = { scope.launch { ffResult = manager.ffmpeg.selfTest() } }) { Text("运行自检") }
+                            TextButton(onClick = { packLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }) { Text("重新导入") }
+                            TextButton(onClick = { showFfmpegUninstall = true }) { Text("卸载") }
+                        }
+                        FfmpegComponent.Status.PREPARING -> {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("正在导入…", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp, top = 2.dp))
+                        }
+                        FfmpegComponent.Status.NEED_PERMISSION -> TextButton(onClick = { StorageAccess.openSettings(ctx) }) { Text("去授权文件访问") }
+                        FfmpegComponent.Status.NEED_SHELL -> TextButton(onClick = onOpenExecution) { Text("去启用执行通道") }
+                        FfmpegComponent.Status.DISABLED -> Text("启用后选择 ffmpeg-arm64.zip 导入", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        else -> {
+                            TextButton(onClick = { packLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }) { Text("导入组件包") }
+                            TextButton(onClick = { scope.launch { manager.ffmpeg.refresh() } }) { Text("重新检测") }
+                        }
+                    }
+                }
+                ffResult?.let {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    ) {
+                        Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                    }
+                }
+                Text(
+                    "只给创作者：转码、抽帧、剪辑、音频提取。组件包不放进 APK，普通用户不需要下载；当前只接受 arm64 静态 ffmpeg/ffprobe 的 zip。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+        }
+
+        CardTitle("内置组件包", trailing = "随 APK 提供 · 无需 Shell")
+        BuiltinPackCard(
+            icon = "PDF",
+            title = "PDF 工具包",
+            subtitle = "页数 / 提取文本 / 合并 / 拆分 / 渲染 PNG",
+            result = pdfResult,
+            onTest = { scope.launch { pdfResult = withContext(Dispatchers.IO) { BuiltinPackSelfTest.pdf(ctx) } } },
+        )
+        BuiltinPackCard(
+            icon = "ZIP",
+            title = "压缩包工具包",
+            subtitle = "zip / tar / tar.gz / tar.bz2 / 7z 创建、解压、列目录",
+            result = archiveResult,
+            onTest = { scope.launch { archiveResult = withContext(Dispatchers.IO) { BuiltinPackSelfTest.archive(ctx) } } },
+        )
+        BuiltinPackCard(
+            icon = "IMG",
+            title = "图片工具包",
+            subtitle = "看尺寸 / 转格式 / 缩放 / 裁剪 / 压到指定 KB",
+            result = imageResult,
+            onTest = { scope.launch { imageResult = withContext(Dispatchers.IO) { BuiltinPackSelfTest.image(ctx) } } },
+        )
+
         CardTitle("准备方式")
         SettingsCard {
             Row(
@@ -259,8 +391,59 @@ fun TestComponentsPage(
             onDismiss = { showCleanAll = false },
         )
     }
+    if (showFfmpegUninstall) {
+        ConfirmDialog(
+            title = "卸载 FFmpeg 组件？",
+            text = "会删除 /data/local/tmp 下的 ffmpeg/ffprobe，保留其它组件和用户文件。",
+            confirm = "卸载",
+            onConfirm = {
+                showFfmpegUninstall = false
+                scope.launch { manager.ffmpeg.uninstall() }
+            },
+            onDismiss = { showFfmpegUninstall = false },
+        )
+    }
 }
 
+@Composable
+private fun BuiltinPackCard(
+    icon: String,
+    title: String,
+    subtitle: String,
+    result: String?,
+    onTest: () -> Unit,
+) {
+    CardTitle(title, trailing = "内置")
+    SettingsCard {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.medium) {
+                    Text(
+                        icon,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+                Column(modifier = Modifier.padding(start = 12.dp).weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextButton(onClick = onTest) { Text("运行自检") }
+            }
+            result?.let {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                ) {
+                    Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                }
+            }
+        }
+    }
+}
 @Composable
 private fun ConfirmDialog(
     title: String,

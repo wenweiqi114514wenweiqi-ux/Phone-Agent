@@ -27,6 +27,8 @@ data class MessageEntity(
     val command: String? = null,   // 实际执行的命令
     val status: String? = null,    // ok | error | pending | refused
     val result: String? = null,
+    /** role=tool 时对应的原生 tool_call id（多轮协议回传用）。 */
+    val toolCallId: String? = null,
     /** 用户附件的 JSON 数组（name/mime/size/path），用于气泡预览。 */
     val attachments: String? = null,
     val createdAt: Long,

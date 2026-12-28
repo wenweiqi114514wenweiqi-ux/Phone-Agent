@@ -92,6 +92,7 @@ object RootShell {
         }
     }
 
+    /** 以 root 执行并返回结构化结果（stdout / stderr 分离，带退出码与超时）。 */
     /** 状态描述，供 UI 展示。 */
     fun statusText(): String = when (available) {
         true -> "已授权（Root）"

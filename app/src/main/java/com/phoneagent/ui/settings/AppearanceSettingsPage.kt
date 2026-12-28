@@ -101,7 +101,7 @@ fun AppearanceSettingsPage(container: AppContainer) {
         }
 
         // ---- 主色 ----
-        CardTitle("主题色", appearance.accent)
+        CardTitle("主题色", accentLabel(appearance.accent))
         SettingsCard {
             FlowRow(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -167,7 +167,7 @@ fun AppearanceSettingsPage(container: AppContainer) {
             }
             ColorSlotRow(
                 label = "主色",
-                hint = appearance.accent,
+                hint = accentLabel(appearance.accent),
                 color = accentSwatch,
                 customized = appearance.accentCustom != 0L,
                 onClick = { editing = 0 },

@@ -1,7 +1,7 @@
 package com.phoneagent.tools
 
 /**
- * 按本轮请求挑工具，减少每次请求里重复发送的 66 份工具定义。
+ * 按本轮请求挑工具，减少每次请求里重复发送的工具定义。
  *
  * 原则：
  * - 文件、Office、网络、OCR、提交交付物这些高频能力始终保留；
@@ -20,6 +20,9 @@ object ToolSelector {
         "file_write", "file_append", "file_grep", "file_tail",
         "file_stat", "file_du", "file_wc", "file_base64", "file_zip",
         "file_unzip", "file_zip_list",
+        "archive_create", "archive_extract", "archive_list",
+        "pdf_info", "pdf_text", "pdf_merge", "pdf_split", "pdf_to_images",
+        "image_info", "image_convert", "image_resize", "image_crop", "image_compress",
         // 文档
         "doc_write", "doc_extract_text", "sheet_write", "sheet_read", "ppt_write",
         // 网络与下载

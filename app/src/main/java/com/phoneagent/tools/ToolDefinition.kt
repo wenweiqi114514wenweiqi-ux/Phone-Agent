@@ -4,7 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
 /** 工具风险等级。 */
-enum class ToolRisk { LOW, HIGH }
+enum class ToolRisk { LOW, MEDIUM, HIGH }
 
 /** 工具执行方式。 */
 enum class ToolHandler { SHELL, API, UI, COMPOSE }

@@ -439,6 +439,130 @@ class ToolRegistry(
             parameters = obj("path" to "zip 文件完整路径"),
             handler = "api", risk = "low", builtin = true,
         ),
+        // ===== 内置组件包：压缩 / PDF / 图片 =====
+        ToolDefinition(
+            name = "archive_create",
+            description = "把文件或目录打包成 zip/tar/tar.gz/tar.bz2/7z。src 支持单个文件、目录或英文逗号分隔多路径；目录递归，单目录会去掉最外层目录名。内置能力，不需要设备有 zip/7z 命令",
+            parameters = obj(
+                "src" to "要打包的源，文件/目录/逗号分隔多路径",
+                "dest" to "输出压缩包的完整路径，扩展名决定格式，如 .tar.gz / .7z",
+                "format" to "可选：zip/tar/tar.gz/tar.bz2/7z；不传则按 dest 扩展名推断",
+            ),
+            handler = "api", risk = "medium", builtin = true,
+        ),
+        ToolDefinition(
+            name = "archive_extract",
+            description = "解压 zip/tar/tar.gz/tar.bz2/7z 到指定目录（已做路径穿越与 symlink 防护），不需要设备有 unzip 命令",
+            parameters = obj(
+                "path" to "压缩包完整路径",
+                "dest" to "解压目标目录，不存在会自动创建",
+            ),
+            handler = "api", risk = "medium", builtin = true,
+        ),
+        ToolDefinition(
+            name = "archive_list",
+            description = "列出 zip/tar/tar.gz/tar.bz2/7z 的内部条目名与大小（前200条），先看清结构再解压或修改",
+            parameters = obj("path" to "压缩包完整路径"),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "pdf_info",
+            description = "读取 PDF 的页数、是否加密、标题、作者和文件大小；不需要设备有 pdfinfo",
+            parameters = obj("path" to "PDF 文件完整路径"),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "pdf_text",
+            description = "提取 PDF 文本。start/end 是页码（从1开始），不传默认全部；不传 dest 直接返回文本（最多3万字），传 dest 写入 txt 文件。扫描件可能没有可提取文本",
+            parameters = obj(
+                "path" to "PDF 文件完整路径",
+                "start" to "起始页，默认1",
+                "end" to "结束页，默认最后一页",
+                "dest" to "可选：输出 txt 路径；不传则直接返回文本",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "pdf_merge",
+            description = "把多个 PDF 按顺序合并成一个；paths 用英文逗号分隔",
+            parameters = obj(
+                "paths" to "多个 PDF 路径，英文逗号分隔",
+                "dest" to "输出 PDF 路径",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "pdf_split",
+            description = "按页码拆分 PDF，每页输出一个文件到 dest 目录。pages 支持 1,3,5-8；不传或 all 表示全部",
+            parameters = obj(
+                "path" to "PDF 文件完整路径",
+                "pages" to "页码，如 1,3,5-8 或 all",
+                "dest" to "输出目录",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "pdf_to_images",
+            description = "把 PDF 每页渲染成 PNG 图片，输出到 dest 目录；scale 默认2.0（约144dpi），范围0.5-4",
+            parameters = obj(
+                "path" to "PDF 文件完整路径",
+                "dest" to "输出目录",
+                "scale" to "可选：缩放倍率，默认2.0",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "image_info",
+            description = "读取图片的尺寸、格式和文件大小；不需要设备有 ImageMagick",
+            parameters = obj("path" to "图片文件完整路径"),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "image_convert",
+            description = "图片转格式：支持输出 jpg/png/webp；quality 1-100，默认88。内置 Bitmap 编解码，不需要外部命令",
+            parameters = obj(
+                "src" to "源图片路径",
+                "dest" to "输出路径，扩展名决定格式（.jpg/.png/.webp）",
+                "quality" to "可选：质量1-100，默认88（PNG 忽略）",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "image_resize",
+            description = "缩放图片。width/height 至少填一个，另一个传0表示按比例；输出格式由 dest 扩展名决定",
+            parameters = obj(
+                "src" to "源图片路径",
+                "dest" to "输出路径",
+                "width" to "目标宽，传0按高度等比",
+                "height" to "目标高，传0按宽度等比",
+                "quality" to "可选：质量1-100，默认88",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "image_crop",
+            description = "裁剪图片：从左上角 (x,y) 开始取 width×height 区域，输出格式由 dest 扩展名决定",
+            parameters = obj(
+                "src" to "源图片路径",
+                "dest" to "输出路径",
+                "x" to "左上角 x",
+                "y" to "左上角 y",
+                "width" to "裁剪宽",
+                "height" to "裁剪高",
+                "quality" to "可选：质量1-100，默认88",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
+        ToolDefinition(
+            name = "image_compress",
+            description = "把图片压到不超过 max_kb（KB）。优先降质量，仍超标再等比缩图；输出建议 .jpg/.webp",
+            parameters = obj(
+                "src" to "源图片路径",
+                "dest" to "输出路径（.jpg/.webp）",
+                "max_kb" to "目标体积上限，单位 KB",
+            ),
+            handler = "api", risk = "low", builtin = true,
+        ),
         ToolDefinition(
             name = "doc_write",
             description = "直接生成可打开的 Word 文档（.docx）。content 支持「# 一级标题」「## 二级」「### 三级」「- 列表」「1. 编号」「> 引用」「**加粗**」「`代码`」，空行分段。写 Word 一律用它，不要手工拼 XML+ZIP",

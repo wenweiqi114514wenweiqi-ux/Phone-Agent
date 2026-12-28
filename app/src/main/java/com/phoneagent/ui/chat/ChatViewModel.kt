@@ -67,6 +67,8 @@ data class ChatUiState(
     val answerStats: Map<String, AnswerStats> = emptyMap(),
     /** 正在流式输出的正文（只在内存里，落库后清空） */
     val streamingText: String = "",
+    /** 当前这一步流式输出的深度思考（终端风展示，随正文一起保留到消息落库） */
+    val streamingReasoning: String = "",
     /** 已请求停止，按钮转圈用 */
     val stopping: Boolean = false,
     /** 输入框草稿：按会话保留，切页/切会话不丢 */
@@ -112,6 +114,8 @@ class ChatViewModel(
     private var lastStreamAt = 0L
     /** 收到“换段”信号，但旧文字还没被 UI 看到：等下一段第一个增量再清空，避免闪断。 */
     private var streamResetPending = false
+    /** 用户主动点停止：收尾时把已流出内容落为"已停止"回答，而不是"被中断"系统行。 */
+    private var stopRequested = false
     private var pendingSend: Pair<String, List<AttachmentMeta>>? = null
 
     init {
@@ -284,6 +288,8 @@ class ChatViewModel(
     /** 重试上一条输入：先删除上一条失败的用户消息，避免重复累积。 */
     fun retry() {
         if (lastUserInput.isBlank()) return
+        // 生成中不允许重试：否则会再排一条重复请求（#24）
+        if (_state.value.sending) return
         viewModelScope.launch {
             // 找到该会话最后一条用户消息，如果内容等于上一条输入且后面没有成功的 assistant 回答，就删掉
             val recent = container.database.messageDao().recentByConversation(conversationId, 10)
@@ -389,6 +395,7 @@ class ChatViewModel(
                     error = null,
                     usage = TokenUsage(),
                     streamingText = "",
+                    streamingReasoning = "",
                 )
             }
             // 看门狗：连续 75 秒没有任何增量/工具事件就当卡死，主动收尾，
@@ -432,7 +439,10 @@ class ChatViewModel(
                     onThought = { t ->
                         lastActivityAt = System.currentTimeMillis()
                         _state.update {
-                            var cur = it.copy(thoughts = it.thoughts + t)
+                            var cur = it.copy(
+                                thoughts = it.thoughts + t,
+                                streamingReasoning = if (t.type == "reasoning") it.streamingReasoning + t.content else it.streamingReasoning,
+                            )
                             // 累积 token 用量（usage 事件）
                             if (t.type == "usage") {
                                 val u = parseUsage(t.content)
@@ -485,8 +495,10 @@ class ChatViewModel(
                         }.isSuccess
                         if (saved) {
                             _state.update { s ->
-                                if (s.messages.any { it.id == note.id }) s
-                                else s.copy(messages = s.messages + note)
+                                val msgs = if (s.messages.any { it.id == note.id }) s.messages
+                                else s.messages + note
+                                // 过程行落库即视为"已渲染"，切页回来不重放入场动画
+                                s.copy(messages = msgs, animatedIds = s.animatedIds + note.id)
                             }
                             streamBuf.setLength(0)
                             streamResetPending = false
@@ -500,8 +512,9 @@ class ChatViewModel(
                         // 通过 Room Flow 回到 UI 需要一帧；立刻清会闪一下甚至吞字。
                         if (streamBuf.isNotEmpty()) {
                             streamResetPending = true
+                            _state.update { it.copy(streamingReasoning = "") }
                         } else {
-                            _state.update { it.copy(streamingText = "") }
+                            _state.update { it.copy(streamingText = "", streamingReasoning = "") }
                         }
                     },
                 )
@@ -509,7 +522,13 @@ class ChatViewModel(
                 // 用户点了停止：已流出的内容由 stop() 落库，这里只做收尾
                 throw e
             } catch (e: Exception) {
-                com.phoneagent.util.AppLog.error("agent", "生成回答失败", e)
+                // 模型/网络/配置类错误（HTTP 4xx/5xx、连不上、Key 不对）属于运行期可自解问题，
+                // 记 ENV 不计入"软件问题"、不弹顶部提示；只有意外异常才记 ERROR（日志降噪）。
+                if (e is com.phoneagent.llm.LlmHttpException || e is java.io.IOException) {
+                    com.phoneagent.util.AppLog.env("agent", "生成回答失败：${e.message}", e)
+                } else {
+                    com.phoneagent.util.AppLog.error("agent", "生成回答失败", e)
+                }
                 _state.update {
                     it.copy(
                         error = e.message ?: "未知错误",
@@ -555,30 +574,43 @@ class ChatViewModel(
                     }
                 }
                 val finalAnswer = answer
-                // 没拿到正式回答（报错/卡死/被中断）时，已经流出的内容也不能就这么消失
-                val userStopped = _state.value.stopping
+                // 没拿到正式回答（报错/卡死/被中断）时，已经流出的内容也不能就这么消失。
+                // 统一在这一处落库（stop() 不再另插一条），避免"已停止"+"被中断"两条相近消息（#25）。
                 val leftover = streamBuf.toString().trim()
+                val userStopped = stopRequested
                 abortReason?.let { reason ->
                     _state.update { it.copy(error = reason) }
                 }
-                if (finalAnswer == null && leftover.isNotBlank() && !userStopped) {
-                    val fallback = MessageEntity(
-                        id = java.util.UUID.randomUUID().toString(),
-                        conversationId = conversationId,
-                        role = "system",
-                        content = leftover + "\n\n（本段被中断，未成为最终回答" +
-                            (abortReason?.let { "：" + it } ?: "") + "）",
-                        createdAt = System.currentTimeMillis(),
-                    )
+                if (finalAnswer == null && leftover.isNotBlank()) {
+                    val fallback = if (stopRequested) {
+                        MessageEntity(
+                            id = java.util.UUID.randomUUID().toString(),
+                            conversationId = conversationId,
+                            role = "assistant",
+                            content = leftover + "\n\n（已停止）",
+                            createdAt = System.currentTimeMillis(),
+                        )
+                    } else {
+                        MessageEntity(
+                            id = java.util.UUID.randomUUID().toString(),
+                            conversationId = conversationId,
+                            role = "system",
+                            content = leftover + "\n\n（本段被中断，未成为最终回答" +
+                                (abortReason?.let { "：" + it } ?: "") + "）",
+                            createdAt = System.currentTimeMillis(),
+                        )
+                    }
                     runCatching {
                         container.database.messageDao().insert(fallback)
                         // 落库后立刻挂到当前列表，别等下一次 Flow。
                         _state.update { s ->
-                            if (s.messages.any { it.id == fallback.id }) s
-                            else s.copy(messages = s.messages + fallback)
+                            val msgs = if (s.messages.any { it.id == fallback.id }) s.messages
+                            else s.messages + fallback
+                            s.copy(messages = msgs, animatedIds = s.animatedIds + fallback.id)
                         }
                     }
                 }
+                stopRequested = false
                 streamBuf.setLength(0)
                 streamResetPending = false
                 watchdogJob?.cancel()
@@ -594,6 +626,9 @@ class ChatViewModel(
                             pendingCommand = null,
                             pendingQuestion = null,
                             pendingOptions = emptyList(),
+                            // 定稿即标记“已渲染”：流式终端里文字已经显示过，正式气泡无论何时
+                            // 第一次绘制（包括切页回来）都直接原位呈现，不再重放入场动画。
+                            animatedIds = it.animatedIds + finalAnswer.id,
                             // 只有正常拿到最终回答才算“完成”；停止/报错/超时不弹完成提示。
                             roundCompletedAt = if (!cancelled && !userStopped) {
                                 System.currentTimeMillis()
@@ -628,7 +663,12 @@ class ChatViewModel(
                 pendingSend = null
                 if (next != null) {
                     _state.update { it.copy(queued = false) }
-                    if (!cancelled || abortReason != null) send(next.first, next.second)
+                    if (!cancelled || abortReason != null) {
+                        send(next.first, next.second)
+                    } else if (_state.value.draft.isBlank()) {
+                        // 用户主动停止/异常收尾：排队消息不静默丢弃，回填输入框让用户看到（#21）
+                        updateDraft(next.first)
+                    }
                 }
             }
         }
@@ -675,14 +715,11 @@ class ChatViewModel(
      * 停止生成：已经流出来的内容照样保留（末尾标"已停止"），不把用户看到的东西吞掉。
      */
     fun stop() {
-        // 以完整缓冲区为准，而不是上一帧 streamingText：
-        // 60ms 节流里的最后几个字也算“用户已经看到/正在看”的内容。
-        val partial = streamBuf.toString().trim().ifBlank {
-            _state.value.streamingText.trim()
-        }
+        // 标记用户主动停止；已流出内容保留在 streamBuf，由 launchRound 的收尾统一落库（#25），
+        // 这里不再另插一条，避免与收尾的兜底行重复。
+        stopRequested = true
         runJob?.cancel()
         runJob = null
-        streamBuf.setLength(0)
         streamResetPending = false
         _state.update {
             it.copy(
@@ -693,26 +730,6 @@ class ChatViewModel(
                 pendingQuestion = null,
                 pendingOptions = emptyList(),
             )
-        }
-        if (partial.isBlank()) return
-        viewModelScope.launch {
-            runCatching {
-                val dao = container.database.messageDao()
-                val last = dao.allByConversation(conversationId).lastOrNull {
-                    it.role == "assistant" && it.command == null && it.status == null
-                }
-                // 已经落库了同内容的回答就不再补一条
-                if (last?.content?.replace("（已停止）", "")?.trim() == partial) return@runCatching
-                dao.insert(
-                    MessageEntity(
-                        id = java.util.UUID.randomUUID().toString(),
-                        conversationId = conversationId,
-                        role = "assistant",
-                        content = partial + "\n\n（已停止）",
-                        createdAt = System.currentTimeMillis(),
-                    )
-                )
-            }.onFailure { com.phoneagent.util.AppLog.warn("agent", "停止后落库失败", it) }
         }
     }
 

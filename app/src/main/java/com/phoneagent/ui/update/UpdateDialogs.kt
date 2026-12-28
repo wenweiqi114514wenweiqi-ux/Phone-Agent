@@ -55,6 +55,7 @@ fun UpdateAvailableDialog(
     hint: String?,
     onDismiss: (noBeta: Boolean) -> Unit,
     onUpdate: (noBeta: Boolean) -> Unit,
+    onCancel: () -> Unit = {},
 ) {
     var noBeta by remember(release.tag) { mutableStateOf(false) }
     var details by remember(release.tag) { mutableStateOf(false) }
@@ -187,6 +188,7 @@ fun UpdateAvailableDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                    TextButton(onClick = onCancel) { Text("取消下载", style = MaterialTheme.typography.labelMedium) }
                 }
                 hint?.let {
                     Text(
@@ -256,6 +258,7 @@ fun UpdateDetailsDialog(
     downloaded: Boolean,
     onClose: () -> Unit,
     onUpdate: () -> Unit,
+    onCancel: () -> Unit = {},
 ) {
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -283,6 +286,7 @@ fun UpdateDetailsDialog(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    TextButton(onClick = onCancel) { Text("取消下载", style = MaterialTheme.typography.labelMedium) }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),

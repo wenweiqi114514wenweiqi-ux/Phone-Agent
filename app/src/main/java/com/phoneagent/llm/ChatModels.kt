@@ -5,7 +5,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
-/** 统一消息体（OpenAI 兼容协议）。 */
+/** 统一消息体（OpenAI 兼容协议，含 role=tool 与 assistant.tool_calls）。 */
 @Serializable
 data class ChatMessage(
     val role: String,
@@ -14,6 +14,28 @@ data class ChatMessage(
     @SerialName("reasoning_content")
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val reasoningContent: String? = null,
+    /** assistant 发起的原生工具调用（role=assistant 时回传，保证多轮协议完整）。 */
+    @SerialName("tool_calls")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val toolCalls: List<OutToolCall>? = null,
+    /** role=tool 时对应的 tool_call id。 */
+    @SerialName("tool_call_id")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val toolCallId: String? = null,
+)
+
+/** 回传给模型的 assistant.tool_calls 元素。 */
+@Serializable
+data class OutToolCall(
+    val id: String,
+    val type: String = "function",
+    val function: OutFunction,
+)
+
+@Serializable
+data class OutFunction(
+    val name: String,
+    val arguments: String,
 )
 
 /** 工具调用（Function Calling）参数定义，注入 LLM 请求。 */
@@ -41,6 +63,9 @@ data class ChatRequest(
     /** 深度思考强度（OpenAI o 系列 / 部分兼容模型的 reasoning_effort）。OFF 时忽略。 */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val reasoning_effort: String? = null,
+    /**  DashScope / Qwen 的思考开关（与 reasoning_effort 二选一）。 */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val enable_thinking: Boolean? = null,
     /** 请求流式响应同时返回 usage（DeepSeek / Qwen 等支持）。 */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val stream_options: JsonObject? = null,
@@ -76,6 +101,10 @@ data class AgentThought(
     val content: String,
     val toolName: String? = null,
     val ts: Long = System.currentTimeMillis(),
+    /** 原生 tool_call 的 id（文本回退协议为 null），用于 role=tool 回传。 */
+    val callId: String? = null,
+    /** type=progress 时的下载百分比（-1 未知），供 UI 画进度条。 */
+    val percent: Int? = null,
 )
 
 /** LLM 配置：多 Provider 可配置，统一 OpenAI 兼容协议。 */

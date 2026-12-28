@@ -46,6 +46,11 @@ fun IssueNotice(
 ) {
     var visible by remember { mutableStateOf(false) }
     var shownFor by remember { mutableStateOf(-1) }
+    // 带一句原因摘要，不再只说"发现了一个问题"（#22）
+    val entries by AppLog.entries.collectAsState()
+    val reason = entries.firstOrNull {
+        it.level == AppLog.Level.WARN || it.level == AppLog.Level.ERROR
+    }?.message?.take(40)
 
     LaunchedEffect(openIssues) {
         if (openIssues > 0 && openIssues != shownFor) {
@@ -86,7 +91,7 @@ fun IssueNotice(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = "发现了一个问题，请点击设置日志进行查看",
+                    text = if (reason != null) "发现问题：$reason… 点击查看日志" else "发现了一个问题，请点击设置日志进行查看",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,

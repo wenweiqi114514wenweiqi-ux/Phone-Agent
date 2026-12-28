@@ -16,7 +16,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
@@ -41,8 +40,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,14 +57,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.phoneagent.data.ModelProfile
-import com.phoneagent.data.ModelRepository
 import com.phoneagent.di.AppContainer
+import com.phoneagent.llm.EndpointGuard
 import com.phoneagent.llm.ModelInfo
 import kotlinx.coroutines.launch
 
 /**
- * 模型与接入：模型列表 + 单选生效 + 添加自定义模型（选模板，只填 API Key）。
- * 首次使用列表为空，需要先添加。
+ * 模型与接入（简洁版）：模型列表 + 单选生效。
+ * 添加模型不再选服务商模板，直接填 Base URL + API Key，
+ * 一键「获取」拉取可用模型、「测试模型」验证连通，保存即用。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,7 +73,6 @@ fun ModelSettingsPage(container: AppContainer) {
     val repo = container.modelRepository
     val state by repo.state.collectAsState()
 
-    var showTemplates by remember { mutableStateOf(false) }
     var formTarget by remember { mutableStateOf<ModelProfile?>(null) }
     var formIsNew by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<ModelProfile?>(null) }
@@ -146,74 +145,24 @@ fun ModelSettingsPage(container: AppContainer) {
 
         Spacer(Modifier.height(4.dp))
         Button(
-            onClick = { showTemplates = true },
+            onClick = {
+                formIsNew = true
+                formTarget = ModelProfile(
+                    id = "m_${System.currentTimeMillis()}",
+                    name = "",
+                    provider = "自定义",
+                    baseUrl = "",
+                    apiKey = "",
+                    model = "",
+                )
+            },
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.large,
         ) {
             Icon(Icons.Filled.Add, contentDescription = null)
-            Text("添加自定义模型", modifier = Modifier.padding(start = 6.dp))
+            Text("添加模型", modifier = Modifier.padding(start = 6.dp))
         }
         Spacer(Modifier.height(8.dp))
-    }
-
-    if (showTemplates) {
-        ModalBottomSheet(onDismissRequest = { showTemplates = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.72f)
-                    .padding(horizontal = 16.dp),
-            ) {
-                Text(
-                    "选择模板",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    "选服务商后填入 API Key 即可保存，Base URL 与模型名已预填。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-                LazyColumn(modifier = Modifier.weight(1f).padding(top = 8.dp)) {
-                    items(ModelRepository.TEMPLATES, key = { it.key }) { t ->
-                        ListItem(
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            headlineContent = { Text(t.label, style = MaterialTheme.typography.titleSmall) },
-                            supportingContent = {
-                                Text(
-                                    if (t.baseUrl.isBlank()) t.hint
-                                    else "${t.model} · 上限 ${fmtContext(t.maxContext)} · ${t.hint}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.outline,
-                                )
-                            },
-                            trailingContent = {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.outline,
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                showTemplates = false
-                                formIsNew = true
-                                formTarget = ModelProfile(
-                                    id = "m_${System.currentTimeMillis()}",
-                                    name = t.label,
-                                    provider = t.key,
-                                    baseUrl = t.baseUrl,
-                                    apiKey = "",
-                                    model = t.model,
-                                    maxContext = t.maxContext,
-                                )
-                            },
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    }
-                }
-            }
-        }
     }
 
     confirmDelete?.let { p ->
@@ -247,7 +196,7 @@ private fun EmptyModelsCard() {
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
             Text(
-                "先添加一个模型才能聊天。点下方按钮选服务商模板，填入 API Key 即可，其余会自动带好。",
+                "先添加一个模型才能聊天：填接口地址（Base URL）和 API Key，点「获取」选模型，测试通过后保存即用。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                 modifier = Modifier.padding(top = 6.dp),
@@ -312,7 +261,10 @@ private fun ModelRow(
     )
 }
 
-/** 表单：新增时只露「名称 + API Key」，其余收进高级设置。 */
+/**
+ * 简洁表单：Base URL + API Key + 模型名（一键获取）+ 测试模型。
+ * 名称按「主机 · 模型名」自动生成；上下文上限收进高级项，留空自动推断。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelFormSheet(
@@ -323,15 +275,16 @@ private fun ModelFormSheet(
     onSave: (ModelProfile) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(initial.name) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var model by remember { mutableStateOf(initial.model) }
-    var maxContext by remember { mutableStateOf(initial.maxContext.toString()) }
+    var maxContext by remember { mutableStateOf(if (isNew) "" else initial.maxContext.toString()) }
     var showKey by remember { mutableStateOf(false) }
-    var advanced by remember { mutableStateOf(!isNew) }
+    var advanced by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var testResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var models by remember { mutableStateOf<List<ModelInfo>>(emptyList()) }
     var picker by remember { mutableStateOf(false) }
 
@@ -342,10 +295,25 @@ private fun ModelFormSheet(
             try {
                 models = container.modelsClient.listModels(baseUrl.trim(), apiKey.trim())
                 if (models.isNotEmpty()) picker = true
+                else error = "接口连通，但没有返回模型列表；请手动填写模型名。"
             } catch (e: Exception) {
                 error = e.message ?: e.javaClass.simpleName
             } finally {
                 loading = false
+            }
+        }
+    }
+
+    fun testModel() {
+        testResult = null
+        testing = true
+        scope.launch {
+            testResult = try {
+                true to container.modelsClient.testModel(baseUrl.trim(), apiKey.trim(), model.trim())
+            } catch (e: Exception) {
+                false to (e.message ?: e.javaClass.simpleName)
+            } finally {
+                testing = false
             }
         }
     }
@@ -373,16 +341,22 @@ private fun ModelFormSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("名称") },
+                value = baseUrl,
+                onValueChange = { baseUrl = it; testResult = null },
+                label = { Text("Base URL（接口地址）") },
                 singleLine = true,
                 shape = MaterialTheme.shapes.large,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Text(
+                "例：https://dashscope.aliyuncs.com/compatible-mode/v1；" +
+                    "内网可写 192.168.1.5:9090/v1（自动补 http://），公网必须 https://。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline,
+            )
             OutlinedTextField(
                 value = apiKey,
-                onValueChange = { apiKey = it },
+                onValueChange = { apiKey = it; testResult = null },
                 label = { Text("API Key") },
                 singleLine = true,
                 shape = MaterialTheme.shapes.large,
@@ -395,60 +369,87 @@ private fun ModelFormSheet(
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
+            Text(
+                "本地服务（Ollama / MLC-LLM / LM Studio）通常不校验 Key，可以留空。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline,
+            )
+            OutlinedTextField(
+                value = model,
+                onValueChange = { model = it; testResult = null },
+                label = { Text("模型名") },
+                singleLine = true,
+                shape = MaterialTheme.shapes.large,
+                trailingIcon = {
+                    TextButton(enabled = !loading && baseUrl.isNotBlank(), onClick = { fetchModels() }) {
+                        Text("获取", style = MaterialTheme.typography.labelSmall)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
 
-            TextButton(onClick = { advanced = !advanced }) {
-                Text(if (advanced) "收起高级设置" else "高级设置（Base URL / 模型 / 上限）")
+            if (loading) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(
+                        "正在获取模型列表…",
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                }
+            }
+            if (error != null) {
+                Text(
+                    "获取失败：$error",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
 
+            OutlinedButton(
+                onClick = { testModel() },
+                enabled = !testing && baseUrl.isNotBlank() && model.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+            ) {
+                if (testing) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("正在测试…", modifier = Modifier.padding(start = 8.dp))
+                } else {
+                    Text("测试模型")
+                }
+            }
+            testResult?.let { (ok, msg) ->
+                Text(
+                    msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                )
+            }
+
+            TextButton(onClick = { advanced = !advanced }) {
+                Text(if (advanced) "收起高级设置" else "高级设置（上下文上限）")
+            }
             if (advanced) {
-                OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it },
-                    label = { Text("Base URL") },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.large,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = model,
-                    onValueChange = { model = it },
-                    label = { Text("模型名") },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.large,
-                    trailingIcon = {
-                        TextButton(enabled = !loading, onClick = { fetchModels() }) {
-                            Text("获取", style = MaterialTheme.typography.labelSmall)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
                 OutlinedTextField(
                     value = maxContext,
                     onValueChange = { maxContext = it.filter { c -> c.isDigit() } },
-                    label = { Text("模型最大上下文（token）") },
+                    label = { Text("模型最大上下文（token，可留空自动）") },
                     singleLine = true,
                     shape = MaterialTheme.shapes.large,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val ctx = maxContext.toIntOrNull()
+                val localTooBig = ctx != null && ctx > 16_384 && EndpointGuard.isLocalEndpoint(baseUrl)
                 Text(
-                    "填该模型真实支持的上限，聊天里超出这个值的上下文不会被使用。",
+                    if (localTooBig) {
+                        "本地小模型通常只有 2048–8192 上下文，填 $ctx 很可能被引擎拒绝。建议先填 4096。"
+                    } else {
+                        "留空自动：「获取」选模型时用服务端返回值；否则云端默认 128K、本地默认 8K。"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
-                )
-            }
-
-            if (loading) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text("正在获取模型列表…", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-            if (error != null) {
-                Text(
-                    "失败：$error",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
+                    color = if (localTooBig) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
                 )
             }
 
@@ -460,16 +461,25 @@ private fun ModelFormSheet(
                     shape = MaterialTheme.shapes.large,
                 ) { Text("取消") }
                 Button(
-                    enabled = apiKey.isNotBlank() && name.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank(),
+                    enabled = baseUrl.isNotBlank() && model.isNotBlank(),
                     onClick = {
+                        val normalized = runCatching { EndpointGuard.requireAllowed(baseUrl) }
+                            .getOrElse {
+                                error = it.message
+                                return@Button
+                            }
+                        val host = EndpointGuard.parse(normalized)?.host ?: "自定义"
+                        val autoName = if (initial.name.isNotBlank()) initial.name
+                        else "$host · ${model.trim()}"
+                        val ctx = maxContext.toIntOrNull()?.coerceIn(1024, 4_000_000)
+                            ?: if (EndpointGuard.isLocalEndpoint(normalized)) 8192 else 131072
                         onSave(
                             initial.copy(
-                                name = name.trim(),
+                                name = autoName,
                                 apiKey = apiKey.trim(),
-                                baseUrl = baseUrl.trim(),
+                                baseUrl = normalized,
                                 model = model.trim(),
-                                maxContext = maxContext.toIntOrNull()?.coerceIn(2048, 4_000_000)
-                                    ?: initial.maxContext,
+                                maxContext = ctx,
                             )
                         )
                     },
@@ -508,7 +518,12 @@ private fun ModelFormSheet(
                                     )
                                 }
                             },
-                            modifier = Modifier.clickable { picker = false; model = m.id },
+                            modifier = Modifier.clickable {
+                                picker = false
+                                model = m.id
+                                testResult = null
+                                m.contextLength?.let { maxContext = it.toString() }
+                            },
                         )
                     }
                 }
